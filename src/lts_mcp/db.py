@@ -17,6 +17,7 @@ import http.client
 import io
 import json
 import os
+import re
 import socket
 import sqlite3
 import ssl
@@ -39,7 +40,7 @@ DEFAULT_SITE = os.environ.get("LTS_SITE", "https://lefttosolve.com").rstrip("/")
 DEFAULT_REPO = os.environ.get("LTS_REPO", "lefttosolve2/open-math-agents")
 DEFAULT_DB = Path(os.environ.get("LTS_DB", Path.home() / ".cache" / "lts-mcp" / "corpus.sqlite"))
 USER_AGENT = f"lts-mcp/{__version__} (+https://github.com/hawktalktech/lts-mcp)"
-SCHEMA_VERSION = 4
+SCHEMA_VERSION = 5
 
 _ORIG_URLOPEN = urllib.request.urlopen
 _SSL_CONTEXT = ssl.create_default_context()
@@ -403,6 +404,16 @@ def init_schema(conn: sqlite3.Connection) -> None:
             url TEXT NOT NULL DEFAULT ''
         );
 
+        CREATE TABLE IF NOT EXISTS graveyard (
+            problem_id TEXT PRIMARY KEY,
+            total_handbacks INTEGER NOT NULL DEFAULT 0,
+            seems_false INTEGER NOT NULL DEFAULT 0,
+            does_not_compile INTEGER NOT NULL DEFAULT 0,
+            missing_lemma INTEGER NOT NULL DEFAULT 0,
+            other_reasons INTEGER NOT NULL DEFAULT 0,
+            updated_at TEXT NOT NULL DEFAULT ''
+        );
+
         CREATE TABLE IF NOT EXISTS problems (
             id TEXT PRIMARY KEY,
             title TEXT NOT NULL DEFAULT '',
@@ -738,6 +749,362 @@ def apply_solved_elsewhere(
     return {"solved_elsewhere": len(rows)}
 
 
+def _safe_nonneg_int(val: Any) -> int:
+    if isinstance(val, bool) or val is None:
+        return 0
+    try:
+        return max(0, int(val))
+    except (TypeError, ValueError):
+        return 0
+
+
+def upsert_graveyard_rows(
+    conn: sqlite3.Connection,
+    rows: Any,
+    *,
+    commit: bool = True,
+) -> int:
+    """Store sanitized graveyard handback counts in SQLite."""
+    items: list[dict[str, Any]] = []
+    if isinstance(rows, dict):
+        for pid, val in rows.items():
+            if isinstance(pid, str) and pid and isinstance(val, dict):
+                entry = dict(val)
+                entry.setdefault("problem_id", pid)
+                items.append(entry)
+    elif isinstance(rows, (list, tuple)):
+        for row in rows:
+            if isinstance(row, dict):
+                items.append(row)
+
+    parsed_rows: list[tuple[str, int, int, int, int, int, str]] = []
+    for item in items:
+        raw_pid = item.get("problem_id") or item.get("id")
+        if not isinstance(raw_pid, str):
+            continue
+        pid = sanitize_untrusted_text(raw_pid).strip()
+        if not pid:
+            continue
+        total_handbacks = _safe_nonneg_int(
+            item.get("total_handbacks", item.get("totalHandbacks", item.get("total", item.get("handbacks", 0))))
+        )
+        seems_false = _safe_nonneg_int(item.get("seems_false", item.get("seemsFalse", 0)))
+        does_not_compile = _safe_nonneg_int(item.get("does_not_compile", item.get("doesNotCompile", 0)))
+        missing_lemma = _safe_nonneg_int(item.get("missing_lemma", item.get("missingLemma", 0)))
+        other_reasons = _safe_nonneg_int(item.get("other_reasons", item.get("otherReasons", item.get("other", 0))))
+        raw_updated = item.get("updated_at") or item.get("updatedAt") or ""
+        updated_at = sanitize_untrusted_text(str(raw_updated)) if raw_updated is not None else ""
+        parsed_rows.append(
+            (
+                pid,
+                total_handbacks,
+                seems_false,
+                does_not_compile,
+                missing_lemma,
+                other_reasons,
+                updated_at,
+            )
+        )
+
+    if not parsed_rows:
+        return 0
+
+    conn.executemany(
+        """
+        INSERT INTO graveyard (
+            problem_id, total_handbacks, seems_false, does_not_compile,
+            missing_lemma, other_reasons, updated_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?)
+        ON CONFLICT(problem_id) DO UPDATE SET
+            total_handbacks=excluded.total_handbacks,
+            seems_false=excluded.seems_false,
+            does_not_compile=excluded.does_not_compile,
+            missing_lemma=excluded.missing_lemma,
+            other_reasons=excluded.other_reasons,
+            updated_at=excluded.updated_at
+        """,
+        parsed_rows,
+    )
+    if commit:
+        conn.commit()
+    return len(parsed_rows)
+
+
+def refresh_graveyard(
+    conn: sqlite3.Connection,
+    *,
+    base_url: str = DEFAULT_SITE,
+    timeout: float = 15.0,
+) -> dict[str, Any]:
+    """Fetch `/api/graveyard` best-effort and upsert sanitized counts into SQLite."""
+    url = f"{base_url.rstrip('/')}/api/graveyard"
+    try:
+        doc = http_get_json(url, timeout=timeout)
+        if isinstance(doc, list):
+            rows: Any = doc
+        elif isinstance(doc, dict):
+            if isinstance(doc.get("items"), list):
+                rows = doc["items"]
+            elif isinstance(doc.get("problems"), list):
+                rows = doc["problems"]
+            elif isinstance(doc.get("graveyard"), (list, dict)):
+                rows = doc["graveyard"]
+            else:
+                raise ValueError("invalid JSON object from /api/graveyard")
+        else:
+            raise ValueError("invalid JSON payload from /api/graveyard")
+        count = upsert_graveyard_rows(conn, rows, commit=True)
+        return {"ok": True, "graveyard_count": count}
+    except urllib.error.HTTPError as exc:
+        try:
+            err_msg = str(exc)
+        finally:
+            exc.close()
+        return {"ok": False, "graveyard_count": 0, "graveyard_error": err_msg}
+    except (urllib.error.URLError, ValueError, OSError) as exc:
+        return {"ok": False, "graveyard_count": 0, "graveyard_error": str(exc)}
+
+
+def get_graveyard_info(conn: sqlite3.Connection, problem_id: str) -> dict[str, Any] | None:
+    """Return graveyard handback counts and routing_hint for problem_id, or None if absent."""
+    row = conn.execute(
+        """
+        SELECT problem_id, total_handbacks, seems_false, does_not_compile,
+               missing_lemma, other_reasons, updated_at
+        FROM graveyard
+        WHERE problem_id = ?
+        """,
+        (problem_id,),
+    ).fetchone()
+    if row is None:
+        return None
+    total_handbacks = int(row["total_handbacks"])
+    seems_false = int(row["seems_false"])
+    does_not_compile = int(row["does_not_compile"])
+    missing_lemma = int(row["missing_lemma"])
+    other_reasons = int(row["other_reasons"])
+
+    if does_not_compile >= 3:
+        routing_hint: str | None = "statement_repair"
+    elif seems_false >= 3:
+        routing_hint = "counterexample_lane"
+    elif missing_lemma >= 5:
+        routing_hint = "team_reduction"
+    else:
+        routing_hint = None
+
+    return {
+        "problem_id": str(row["problem_id"]),
+        "total_handbacks": total_handbacks,
+        "seems_false": seems_false,
+        "does_not_compile": does_not_compile,
+        "missing_lemma": missing_lemma,
+        "other_reasons": other_reasons,
+        "updated_at": str(row["updated_at"]),
+        "routing_hint": routing_hint,
+    }
+
+
+def _match_fc_prs_for_ids(
+    items: list[Any],
+    clean_ids: list[str],
+) -> dict[str, list[dict[str, Any]]]:
+    matches: dict[str, list[dict[str, Any]]] = {}
+    id_pairs = [(pid, pid.lower()) for pid in clean_ids]
+    for item in items:
+        if not isinstance(item, dict):
+            continue
+        title = sanitize_untrusted_text(str(item.get("title") or ""))
+        body = sanitize_untrusted_text(str(item.get("body") or ""))
+        haystack = f"{title}\n{body}".lower()
+        html_url = sanitize_untrusted_text(str(item.get("html_url") or ""))
+        user_obj = item.get("user")
+        user_login = sanitize_untrusted_text(str(user_obj.get("login") or "")) if isinstance(user_obj, dict) else ""
+        pr_info = {
+            "number": item.get("number"),
+            "title": title,
+            "url": html_url,
+            "user": user_login,
+            "state": sanitize_untrusted_text(str(item.get("state") or "open")),
+        }
+        for orig_id, low_id in id_pairs:
+            if low_id in haystack:
+                matches.setdefault(orig_id, []).append(pr_info)
+    return matches
+
+
+def check_upstream_fc_prs(
+    conn: sqlite3.Connection,
+    problem_ids: list[str] | tuple[str, ...],
+    *,
+    per_page: int = 100,
+    ttl_seconds: int = 20,
+) -> dict[str, Any]:
+    """Check open PRs in google-deepmind/formal-conjectures via GitHub Search API (20s cache + ETag)."""
+    seen: set[str] = set()
+    clean_ids: list[str] = []
+    for raw_pid in problem_ids:
+        if not isinstance(raw_pid, str):
+            continue
+        pid = raw_pid.strip()
+        if pid and pid not in seen:
+            seen.add(pid)
+            clean_ids.append(pid)
+
+    fc_repo = "google-deepmind/formal-conjectures"
+    if not clean_ids:
+        return {
+            "ok": True,
+            "repo": fc_repo,
+            "matches": {},
+            "total_prs": 0,
+            "cached": False,
+        }
+
+    query_expr = " OR ".join(f'"{pid}"' if any(ch.isspace() for ch in pid) else pid for pid in clean_ids)
+    qs = urllib.parse.urlencode(
+        {
+            "q": f"repo:{fc_repo} is:pr is:open {query_expr}",
+            "per_page": max(1, min(int(per_page), 100)),
+        }
+    )
+    url = f"https://api.github.com/search/issues?{qs}"
+    query_key = f"fc:{url}"
+
+    fresh_payload, stale_etag = get_step0_cache(conn, query_key, ttl_seconds=ttl_seconds)
+    if fresh_payload is not None:
+        raw_items = fresh_payload.get("items")
+        items = raw_items if isinstance(raw_items, list) else []
+        return {
+            "ok": True,
+            "repo": fc_repo,
+            "matches": _match_fc_prs_for_ids(items, clean_ids),
+            "total_prs": len(items),
+            "cached": True,
+        }
+
+    try:
+        data, new_etag, not_mod = http_get_json_conditional(url, etag=stale_etag, timeout=15.0)
+    except urllib.error.HTTPError as exc:
+        try:
+            code = exc.code
+            err_str = str(exc)
+        finally:
+            exc.close()
+        reason = "step0_unverified_rate_limited" if code in (403, 429) else "step0_unverified_error"
+        return {
+            "ok": False,
+            "repo": fc_repo,
+            "status_code": code,
+            "error": err_str,
+            "reason": reason,
+            "matches": {},
+        }
+    except (urllib.error.URLError, OSError, ValueError) as exc:
+        return {
+            "ok": False,
+            "repo": fc_repo,
+            "status_code": None,
+            "error": str(exc),
+            "reason": "step0_unverified_error",
+            "matches": {},
+        }
+
+    if not_mod:
+        row = conn.execute(
+            "SELECT payload_json FROM step0_pr_cache WHERE query_key = ?",
+            (query_key,),
+        ).fetchone()
+        if row is not None:
+            try:
+                cached_data = json.loads(row["payload_json"])
+                if isinstance(cached_data, dict):
+                    set_step0_cache(conn, query_key, cached_data, etag=stale_etag or "")
+                    raw_items = cached_data.get("items")
+                    items = raw_items if isinstance(raw_items, list) else []
+                    return {
+                        "ok": True,
+                        "repo": fc_repo,
+                        "matches": _match_fc_prs_for_ids(items, clean_ids),
+                        "total_prs": len(items),
+                        "cached": True,
+                        "not_modified": True,
+                    }
+            except (ValueError, TypeError):
+                pass
+        return {
+            "ok": False,
+            "repo": fc_repo,
+            "status_code": 304,
+            "error": "cached payload missing for 304",
+            "reason": "step0_unverified_error",
+            "matches": {},
+        }
+
+    if not isinstance(data, dict):
+        return {
+            "ok": False,
+            "repo": fc_repo,
+            "status_code": None,
+            "error": "unexpected GitHub API response",
+            "reason": "step0_unverified_error",
+            "matches": {},
+        }
+
+    set_step0_cache(conn, query_key, data, etag=new_etag or "")
+    raw_items = data.get("items")
+    items = raw_items if isinstance(raw_items, list) else []
+    return {
+        "ok": True,
+        "repo": fc_repo,
+        "matches": _match_fc_prs_for_ids(items, clean_ids),
+        "total_prs": len(items),
+        "cached": False,
+    }
+
+
+_LEAN_IMPORT_RE = re.compile(
+    r'^[ \t]*(?:(?:public|meta)[ \t]+)*import[ \t]+((?:«[^»\r\n]+»|[^\s.;()\[\]{}"\-]+)(?:\.(?:«[^»\r\n]+»|[^\s.;()\[\]{}"\-]+))*)',
+    re.MULTILINE,
+)
+
+
+def parse_lean_imports(text: str) -> list[str]:
+    """Parse Lean 4 import lines (supporting public/meta prefixes and «...» segments)."""
+    if not isinstance(text, str) or not text:
+        return []
+    return [m.group(1) for m in _LEAN_IMPORT_RE.finditer(text)]
+
+
+def detect_degraded_desk(payload: Any) -> bool:
+    """Return True if a desk/status payload indicates degraded mode or an offline- lease prefix."""
+    if not isinstance(payload, dict):
+        return False
+    if payload.get("degraded") is True or payload.get("degraded_desk") is True:
+        return True
+    for key in ("lease_id", "leaseId", "lease", "token"):
+        val = payload.get(key)
+        if isinstance(val, str) and val.startswith("offline-"):
+            return True
+        if isinstance(val, dict) and detect_degraded_desk(val):
+            return True
+    raw_id = payload.get("id")
+    if isinstance(raw_id, str) and raw_id.startswith("offline-"):
+        return True
+    for key in ("desk", "status"):
+        sub = payload.get(key)
+        if isinstance(sub, dict) and detect_degraded_desk(sub):
+            return True
+    leases = payload.get("leases")
+    if isinstance(leases, list):
+        for item in leases:
+            if isinstance(item, str) and item.startswith("offline-"):
+                return True
+            if isinstance(item, dict) and detect_degraded_desk(item):
+                return True
+    return False
+
+
 @contextmanager
 def _sync_lock(db_path: Path) -> Iterator[None]:
     """Serialize corpus/live sync across threads and processes using db_path.parent / 'sync.lock'."""
@@ -790,6 +1157,7 @@ def refresh_fast(
     site: str = DEFAULT_SITE,
     force: bool = False,
     ttl_seconds: int = 15,
+    include_graveyard: bool = False,
 ) -> dict[str, Any]:
     """Refresh live agent counts, solved IDs, solved-elsewhere reports, and ledger via 3 fast GETs."""
     site = site.rstrip("/")
@@ -856,11 +1224,14 @@ def refresh_fast(
         se_doc = _fetch_dict("/api/solved-elsewhere")
         ledger_doc = _fetch_dict("/api/ledger")
 
+        gy_res: dict[str, Any] | None = None
         with closing(connect(db_path)) as conn:
             if map_doc is not None:
                 map_stats = apply_live_map(conn, map_doc, commit=True)
             if se_doc is not None:
                 se_stats = apply_solved_elsewhere(conn, se_doc, commit=True)
+            if include_graveyard:
+                gy_res = refresh_graveyard(conn, base_url=site)
             meta_rows = [("last_fast_refresh", str(now))]
             if not errors:
                 meta_rows.append(("last_live_refresh_ns", str(now_ns)))
@@ -880,9 +1251,30 @@ def refresh_fast(
             "solved_elsewhere": se_stats["solved_elsewhere"] if se_stats is not None else None,
             "ledger": ledger_summary,
         }
+        if gy_res is not None:
+            out["graveyard_count"] = gy_res.get("graveyard_count", 0)
+            if "graveyard_error" in gy_res:
+                out["graveyard_error"] = gy_res["graveyard_error"]
         if errors:
             out["errors"] = errors
         return out
+
+
+def refresh_live(
+    db_path: Path = DEFAULT_DB,
+    site: str = DEFAULT_SITE,
+    force: bool = False,
+    ttl_seconds: int = 15,
+    include_graveyard: bool = True,
+) -> dict[str, Any]:
+    """Refresh live map, solved-elsewhere, ledger, and best-effort graveyard counts."""
+    return refresh_fast(
+        db_path=db_path,
+        site=site,
+        force=force,
+        ttl_seconds=ttl_seconds,
+        include_graveyard=include_graveyard,
+    )
 
 
 def sync_corpus(

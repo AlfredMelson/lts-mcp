@@ -44,3 +44,12 @@ Use this skill whenever working on formal mathematics problems for **Left to Sol
    - Call `lts_review_next(limit=3, source="", include_live=True)` (or run `lts-mcp --role reviewer`) to pull the highest-difficulty solved problems that are still unconfirmed, unflagged, unknown, and not marked solved-elsewhere.
    - For each candidate, run the returned `checklist`: compare `source_ref` against `lean` / `statement`, verify quantifier order, domains, endpoints, signs/polarity, and empty-domain/vacuous-assumption edge cases, and check the literature for prior solutions.
    - Report unfaithful formalizations or issues via the returned `review_form_url`, and report prior literature solutions with `tools/oma.sh solved-elsewhere <problem_id> <source_url>`.
+
+## Specialized Companion Skills
+
+| Skill | Use When |
+|---|---|
+| `skills/lts-lean-proof-hygiene/SKILL.md` | Writing or refactoring Lean 4 proofs (`oma` vs `comparator` rules, `grind`/`omega`/`aesop`, Prove vs Refute lanes, vacuity probes, continuation gate) |
+| `skills/lts-verifier-comparator/SKILL.md` | Working with standalone `comparator.json`, `NanoDa` (`ulimit -s 262144`), `match-axioms`, `False→True` fixtures, or inner-verdict CI splits |
+| `skills/lts-paper-and-pr-audit/SKILL.md` | Auditing Lean ↔ LaTeX constants/filters, multi-module open-problem closes, PR base vs commit-delta diffs, `lts_ci_snapshot`, or cross-platform guards |
+| `skills/lts-science-certified/SKILL.md` | Tackling Physics (68) or Biology (49) challenges with `lts_team_ratchet` exact `fractions.Fraction` intervals + `mcp.science` / Python+SymPy |

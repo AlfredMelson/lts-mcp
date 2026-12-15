@@ -3,16 +3,19 @@
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import logging
 import os
 import re
+import subprocess
 import sys
 import time
 import urllib.error
 import urllib.parse
 import warnings
 from contextlib import closing
+from datetime import datetime
 from pathlib import Path
 from typing import Any
 
@@ -21,14 +24,18 @@ from .db import (
     DEFAULT_DB,
     DEFAULT_REPO,
     DEFAULT_SITE,
+    check_upstream_fc_prs,
     connect,
     count_problems,
+    detect_degraded_desk,
+    get_graveyard_info,
     get_problem,
     get_solved_elsewhere,
     get_step0_cache,
     http_get_json,
     http_get_json_conditional,
     http_get_text,
+    parse_lean_imports,
     query_problems_page,
     query_review_candidates,
     refresh_fast,
@@ -45,6 +52,7 @@ from .teamwork import (
     load_plan,
     post_result,
     record_ratchet,
+    strip_lean_comments,
 )
 from .update import check_for_update, run_self_update
 
@@ -69,6 +77,7 @@ _UNTRUSTED_OUTPUT_TOOLS = frozenset(
         "lts_wiki_unlocks",
         "lts_team_status",
         "lts_team_export_plan",
+        "lts_ci_snapshot",
     }
 )
 
@@ -152,17 +161,25 @@ TOOLS: list[dict[str, Any]] = [
                 "problem_id": {"type": "string"},
                 "live": {"type": "boolean", "default": True},
                 "include_skeleton": {"type": "boolean", "default": False},
+                "offset": {"type": "integer", "minimum": 0, "default": 0, "description": "Optional byte offset for bounded statement_lean reads."},
+                "max_bytes": {"type": "integer", "minimum": 1, "description": "Optional max UTF-8 bytes to return for statement_lean."},
             },
         },
     },
     {
         "name": "lts_submit_preflight",
-        "description": "Return the safe, non-gitmon-clogging submission instructions (Site Queue / [batch] mode) and lint checklist for a problem.",
+        "description": "Dual-mode, zero-clone-safe submission preflight (auto/oma/comparator): source-policy lint, Lean 4 import parsing, bloat heuristics, and safe submission instructions.",
         "annotations": _annot(read_only=True, idempotent=True, open_world=False),
         "inputSchema": {
             "type": "object",
             "required": ["problem_id"],
-            "properties": {"problem_id": {"type": "string"}},
+            "properties": {
+                "problem_id": {"type": "string"},
+                "mode": {"type": "string", "enum": ["auto", "oma", "comparator"], "default": "auto"},
+                "lean_code": {"type": "string", "description": "Optional Lean 4 source text to preflight."},
+                "file_path": {"type": "string", "description": "Optional path to Lean 4 file to preflight."},
+                "repo_dir": {"type": "string", "description": "Optional local repository directory for comparator/git worktree checks."},
+            },
         },
     },
     {
@@ -194,6 +211,11 @@ TOOLS: list[dict[str, Any]] = [
                     "type": "boolean",
                     "default": True,
                     "description": "Run one combined GitHub PR search query across all candidate IDs.",
+                },
+                "check_upstream_fc": {
+                    "type": "boolean",
+                    "default": False,
+                    "description": "Also check google-deepmind/formal-conjectures open PRs via GitHub Search API.",
                 },
             },
         },
@@ -232,6 +254,7 @@ TOOLS: list[dict[str, Any]] = [
                             "name": {"type": "string"},
                             "statement": {"type": "string"},
                             "detail": {"type": "string"},
+                            "lane": {"type": "string", "enum": ["prove", "refute"], "default": "prove"},
                         },
                     },
                 },
@@ -376,6 +399,20 @@ TOOLS: list[dict[str, Any]] = [
             },
         },
     },
+    {
+        "name": "lts_ci_snapshot",
+        "description": "Fetch a compact GitHub Actions workflow run snapshot (run status, jobs with elapsed_s, artifacts, and concurrency warning) via REST API." + _UNTRUSTED_HINT,
+        "annotations": _annot(read_only=True, idempotent=True, open_world=True),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "repo": {"type": "string", "default": "lefttosolve2/open-math-agents", "description": "GitHub repository (owner/name)."},
+                "run_id": {"type": "integer", "minimum": 1, "description": "Specific workflow run ID (omit for latest run)."},
+                "workflow": {"type": "string", "description": "Optional workflow file name or ID when run_id is omitted."},
+                "configured_timeout_minutes": {"type": "integer", "minimum": 1, "description": "Optional configured workflow timeout_minutes for comparison against runtime_verified."},
+            },
+        },
+    },
 ]
 
 ALL_TOOL_NAMES: frozenset[str] = frozenset(t["name"] for t in TOOLS)
@@ -383,9 +420,9 @@ ALL_TOOL_NAMES: frozenset[str] = frozenset(t["name"] for t in TOOLS)
 ROLE_TOOLS: dict[str, frozenset[str]] = {
     "solver": frozenset({"lts_find_problems", "lts_triage_batch", "lts_problem_state", "lts_check_competing_prs", "lts_wiki_search", "lts_wiki_decl", "lts_wiki_unlocks", "lts_submit_preflight", "lts_team_ratchet"}),
     "reviewer": frozenset({"lts_review_next", "lts_problem_state", "lts_wiki_decl", "lts_wiki_search", "lts_check_competing_prs", "lts_status"}),
-    "team": frozenset({"lts_wiki_frontier", "lts_problem_state", "lts_team_create_plan", "lts_team_status", "lts_team_claim_lemma", "lts_team_post_result", "lts_team_ratchet", "lts_team_export_plan"}),
+    "team": frozenset({"lts_wiki_frontier", "lts_problem_state", "lts_team_create_plan", "lts_team_status", "lts_team_claim_lemma", "lts_team_post_result", "lts_team_ratchet", "lts_team_export_plan", "lts_ci_snapshot"}),
     "science": frozenset({"lts_science_problems", "lts_status", "lts_problem_state", "lts_triage_batch", "lts_team_create_plan", "lts_team_status", "lts_team_claim_lemma", "lts_team_post_result", "lts_team_ratchet", "lts_submit_preflight"}),
-    "ops": frozenset({"lts_status", "lts_sync", "lts_refresh_live", "lts_triage_batch", "lts_check_competing_prs"}),
+    "ops": frozenset({"lts_status", "lts_sync", "lts_refresh_live", "lts_triage_batch", "lts_check_competing_prs", "lts_ci_snapshot"}),
 }
 
 
@@ -701,6 +738,328 @@ def handle_tool(
     return res
 
 
+def _slice_utf8_bounded(text: str, offset: int, max_bytes: int | None) -> tuple[str, int, bool, int | None, str]:
+    """Slice UTF-8 text by byte offset/max_bytes cleanly, returning (text, total_bytes, truncated, next_offset, sha256)."""
+    raw = text.encode("utf-8")
+    total_bytes = len(raw)
+    sha256 = hashlib.sha256(raw).hexdigest()
+    start = min(max(0, offset), total_bytes)
+    if start == 0 and max_bytes is None:
+        return text, total_bytes, False, None, sha256
+    end = total_bytes if max_bytes is None else min(total_bytes, start + max_bytes)
+    if end < total_bytes:
+        while end > start and (raw[end] & 0xC0) == 0x80:
+            end -= 1
+    chunk = raw[start:end]
+    truncated = end < total_bytes
+    next_offset = end if truncated else None
+    return chunk.decode("utf-8", errors="replace"), total_bytes, truncated, next_offset, sha256
+
+
+_STD_LEAN_PREFIXES = frozenset({
+    "Mathlib", "Std", "Init", "Lean", "Batteries", "Aesop",
+    "ProofWidgets", "Qq", "ImportGraph", "LeanSearchClient", "Plausible",
+})
+_POLICY_TACTICS_RE = re.compile(r"(?<![A-Za-z0-9_])(exact\?|apply\?|rw\?|simp\?)(?![A-Za-z0-9_?])")
+_POLICY_AXIOMS_RE = re.compile(r"\b(admit|sorryAx)\b")
+_UPSTREAM_AT_RE = re.compile(r"@([A-Za-z_][A-Za-z0-9_']*\.[A-Za-z_][A-Za-z0-9_'.]*)")
+_OMA_FILE_PATH_RE = re.compile(r"^(?:.*/)?(?:proofs/[A-Za-z0-9_.-]+\.lean|reductions/[A-Za-z0-9_.-]+\.R\.lean)$")
+
+
+def _is_git_worktree(repo_dir: Path) -> bool:
+    if not repo_dir.is_dir():
+        return False
+    try:
+        res = subprocess.run(
+            ["git", "-C", str(repo_dir), "rev-parse", "--is-inside-work-tree"],
+            capture_output=True,
+            text=True,
+            timeout=5,
+        )
+        return res.returncode == 0 and res.stdout.strip() == "true"
+    except (OSError, subprocess.SubprocessError):
+        return False
+
+
+def _run_submit_preflight(
+    *,
+    pid: str,
+    mode: str,
+    lean_code: str,
+    file_path: str,
+    repo_dir: str,
+    site: str,
+    db_path: Path,
+) -> dict[str, Any]:
+    if mode not in ("auto", "oma", "comparator"):
+        raise ValueError(f"argument mode must be 'auto', 'oma', or 'comparator' (got {mode!r})")
+
+    rd = Path(repo_dir) if repo_dir else None
+    effective_mode = mode
+    if mode == "auto":
+        effective_mode = "comparator" if (rd is not None and (rd / "comparator.json").is_file()) else "oma"
+
+    errors: list[str] = []
+    warnings_list: list[str] = []
+    parsed_imports: list[str] = []
+
+    code_text = lean_code
+    if not code_text and file_path:
+        fp = Path(file_path)
+        if not fp.is_absolute() and rd is not None and (rd / fp).is_file():
+            fp = rd / fp
+        if fp.is_file():
+            code_text = fp.read_text(encoding="utf-8", errors="replace")
+        else:
+            errors.append(f"file not found: {file_path}")
+
+    is_worktree = _is_git_worktree(rd) if rd is not None else False
+
+    if code_text:
+        if not code_text.lstrip().startswith("/-!"):
+            warnings_list.append("missing top-of-file module docstring (/-!)")
+
+        clean_code = strip_lean_comments(code_text)
+        for m in _POLICY_TACTICS_RE.finditer(clean_code):
+            errors.append(f"forbidden interactive tactic: {m.group(1)}")
+        for m in _POLICY_AXIOMS_RE.finditer(clean_code):
+            errors.append(f"forbidden construct: {m.group(1)}")
+
+        parsed_imports = parse_lean_imports(code_text)
+        if is_worktree and rd is not None:
+            try:
+                ls_res = subprocess.run(
+                    ["git", "-C", str(rd), "ls-files"],
+                    capture_output=True,
+                    text=True,
+                    timeout=10,
+                )
+                if ls_res.returncode == 0:
+                    tracked = set(ls_res.stdout.splitlines())
+                    for imp in parsed_imports:
+                        top = imp.split(".", 1)[0].strip("«»")
+                        if top in _STD_LEAN_PREFIXES:
+                            continue
+                        rel_lean = "/".join(seg.strip("«»") for seg in imp.split(".")) + ".lean"
+                        if rel_lean not in tracked:
+                            warnings_list.append(f"local import not found in git ls-files: {imp} ({rel_lean})")
+            except (OSError, subprocess.SubprocessError):
+                pass
+        else:
+            # Zero-clone safe: check local corpus.sqlite if present without invoking git
+            if db_path.exists():
+                with closing(connect(db_path)) as _conn:
+                    _ = _conn.execute("SELECT 1").fetchone()
+
+        # Proof-term bloat heuristic
+        digits_collapsed = clean_code.replace("_", "")
+        has_huge_literal = bool(re.search(r"(?<![0-9])[0-9]{101,}(?![0-9])", digits_collapsed))
+        decide_count = len(re.findall(r"\bdecide\b", clean_code))
+        long_decide_line = any(
+            "decide" in line and len(line) > 300
+            for line in clean_code.splitlines()
+        )
+        if has_huge_literal or decide_count >= 3 or long_decide_line:
+            suggestion = (
+                f"consider moving heavy computation to reductions/{pid}.R.lean"
+                if effective_mode == "oma"
+                else "consider leaf splitting into Generated/*.lean"
+            )
+            warnings_list.append(f"potential proof-term bloat (>100-digit literal or large decide block); {suggestion}")
+
+        if effective_mode == "oma":
+            for m in _UPSTREAM_AT_RE.finditer(clean_code):
+                prefix = clean_code[: m.start()].rstrip()
+                if not prefix.endswith("type_of%"):
+                    errors.append(
+                        f"@{m.group(1)} in value position is rejected (use `type_of% @{m.group(1)}` to prevent sorryAx gate failure)"
+                    )
+
+    if effective_mode == "oma" and file_path:
+        norm_fp = file_path.replace("\\", "/")
+        if not _OMA_FILE_PATH_RE.match(norm_fp):
+            errors.append(f"file_path {file_path!r} does not match OMA pattern proofs/{pid}.lean or reductions/{pid}.R.lean")
+
+    if effective_mode == "comparator" and rd is not None:
+        comp_path = rd / "comparator.json"
+        if comp_path.is_file():
+            try:
+                comp_data = json.loads(comp_path.read_text(encoding="utf-8", errors="replace"))
+                if isinstance(comp_data, dict):
+                    def_names = comp_data.get("definition_names")
+                    if isinstance(def_names, list) and len(def_names) > 0:
+                        warnings_list.append(
+                            "comparator.json has non-empty definition_names; fixed Challenge predicates must NOT be listed in definition_names"
+                        )
+            except (ValueError, OSError):
+                warnings_list.append("failed to parse comparator.json")
+
+        if is_worktree:
+            try:
+                diff_res = subprocess.run(
+                    ["git", "-C", str(rd), "diff", "--name-only"],
+                    capture_output=True,
+                    text=True,
+                    timeout=10,
+                )
+                if diff_res.returncode == 0:
+                    changed = set(diff_res.stdout.splitlines())
+                    for protected in ("lake-manifest.json", "lean-toolchain"):
+                        if protected in changed:
+                            warnings_list.append(f"unrequested mutation to {protected} detected in git diff")
+            except (OSError, subprocess.SubprocessError):
+                pass
+            try:
+                stage_res = subprocess.run(
+                    ["git", "-C", str(rd), "ls-files", "--stage"],
+                    capture_output=True,
+                    text=True,
+                    timeout=10,
+                )
+                if stage_res.returncode == 0:
+                    for line in stage_res.stdout.splitlines():
+                        parts = line.split(None, 3)
+                        if len(parts) < 4:
+                            continue
+                        file_mode, _, _, rel_path = parts
+                        if file_mode == "100644":
+                            is_sh = rel_path.endswith(".sh")
+                            has_shebang = False
+                            if not is_sh:
+                                target = rd / rel_path
+                                if target.is_file():
+                                    try:
+                                        with target.open("rb") as fh:
+                                            has_shebang = fh.read(2) == b"#!"
+                                    except OSError:
+                                        pass
+                            if is_sh or has_shebang:
+                                warnings_list.append(
+                                    f"exec-bit loss (100755 -> 100644) on script {rel_path}"
+                                )
+            except (OSError, subprocess.SubprocessError):
+                pass
+
+    return {
+        "problem_id": pid,
+        "mode": effective_mode,
+        "passed": len(errors) == 0,
+        "errors": errors,
+        "warnings": warnings_list,
+        "parsed_imports": parsed_imports,
+        "preferred_route": "Site Queue (OMA_SUBMIT) or [batch] PR via tools/oma.sh — avoid opening 1-PR-per-proof to reduce GitHub gitmon throttling.",
+        "checklist": [
+            "Verify problem is open, unflagged, and not already solved/claimed via lts_problem_state.",
+            "No sorry, sorryAx, native_decide, #eval, unsafeBaseIO, or skipKernelTC.",
+            "Theorem signature must match OMA.solution / OMA.disproof exactly.",
+            "If using teammates' lemmas from Teamwork Mode, keep `-- uses board #<n> <lemma> · by @<handle>` comments for credit.",
+        ],
+        "join_url": f"{site}/join",
+    }
+
+
+def _parse_iso_elapsed(started_at: Any, completed_at: Any) -> int | None:
+    if not isinstance(started_at, str) or not isinstance(completed_at, str):
+        return None
+    if not started_at.strip() or not completed_at.strip():
+        return None
+    try:
+        t0 = datetime.fromisoformat(started_at.replace("Z", "+00:00"))
+        t1 = datetime.fromisoformat(completed_at.replace("Z", "+00:00"))
+        return max(0, int((t1 - t0).total_seconds()))
+    except ValueError:
+        return None
+
+
+def _run_ci_snapshot(
+    *,
+    repo: str,
+    run_id: int | None,
+    workflow: str,
+    configured_timeout_minutes: int | None,
+) -> dict[str, Any]:
+    if "/" not in repo or ".." in repo or any(ch.isspace() for ch in repo):
+        raise ValueError(f"invalid GitHub repo {repo!r}: expected 'owner/name'")
+
+    def _gh_get(url: str) -> Any:
+        data, _, _ = http_get_json_conditional(url, timeout=15.0)
+        return data
+
+    try:
+        if run_id is not None:
+            if run_id <= 0:
+                raise ValueError("argument run_id must be > 0")
+            run_obj = _gh_get(f"https://api.github.com/repos/{repo}/actions/runs/{run_id}")
+            if not isinstance(run_obj, dict):
+                return {"ok": False, "repo": repo, "error": "unexpected workflow run payload"}
+        else:
+            if workflow:
+                wf_q = urllib.parse.quote(workflow, safe="")
+                runs_url = f"https://api.github.com/repos/{repo}/actions/workflows/{wf_q}/runs?per_page=1"
+            else:
+                runs_url = f"https://api.github.com/repos/{repo}/actions/runs?per_page=1"
+            runs_doc = _gh_get(runs_url)
+            raw_runs = runs_doc.get("workflow_runs") if isinstance(runs_doc, dict) else None
+            if not isinstance(raw_runs, list) or not raw_runs or not isinstance(raw_runs[0], dict):
+                return {"ok": False, "repo": repo, "error": "no workflow runs found"}
+            run_obj = raw_runs[0]
+
+        resolved_run_id = run_obj.get("id")
+        if not isinstance(resolved_run_id, int):
+            return {"ok": False, "repo": repo, "error": "workflow run missing numeric id"}
+
+        jobs_doc = _gh_get(f"https://api.github.com/repos/{repo}/actions/runs/{resolved_run_id}/jobs?per_page=50")
+        raw_jobs = jobs_doc.get("jobs") if isinstance(jobs_doc, dict) else []
+        jobs_list: list[dict[str, Any]] = []
+        if isinstance(raw_jobs, list):
+            for j in raw_jobs:
+                if not isinstance(j, dict):
+                    continue
+                jobs_list.append({
+                    "name": j.get("name"),
+                    "status": j.get("status"),
+                    "conclusion": j.get("conclusion"),
+                    "elapsed_s": _parse_iso_elapsed(j.get("started_at"), j.get("completed_at")),
+                })
+
+        artifacts_doc = _gh_get(f"https://api.github.com/repos/{repo}/actions/runs/{resolved_run_id}/artifacts?per_page=50")
+        raw_artifacts = artifacts_doc.get("artifacts") if isinstance(artifacts_doc, dict) else []
+        artifacts_list: list[dict[str, Any]] = []
+        if isinstance(raw_artifacts, list):
+            for a in raw_artifacts:
+                if not isinstance(a, dict):
+                    continue
+                artifacts_list.append({
+                    "name": a.get("name"),
+                    "size_bytes": a.get("size_in_bytes"),
+                    "digest": a.get("digest") or a.get("id"),
+                })
+
+        return {
+            "ok": True,
+            "repo": repo,
+            "run_id": resolved_run_id,
+            "head_sha": run_obj.get("head_sha"),
+            "status": run_obj.get("status"),
+            "conclusion": run_obj.get("conclusion"),
+            "configured_timeout_minutes": configured_timeout_minutes,
+            "runtime_verified": False,
+            "jobs": jobs_list,
+            "artifacts": artifacts_list,
+            "note": (
+                "Warning: GitHub Actions workflows without concurrency cancel-in-progress do not auto-cancel "
+                "superseded runs; configured_timeout_minutes is distinct from runtime_verified."
+            ),
+        }
+    except urllib.error.HTTPError as e:
+        try:
+            return {"ok": False, "repo": repo, "status_code": e.code, "error": str(e)}
+        finally:
+            e.close()
+    except (urllib.error.URLError, OSError, ValueError) as e:
+        return {"ok": False, "repo": repo, "error": str(e)}
+
+
 def _handle_tool_inner(
     name: str,
     args: dict[str, Any],
@@ -715,11 +1074,14 @@ def _handle_tool_inner(
     if name == "lts_status":
         with closing(connect(db_path)) as conn:
             total = conn.execute("SELECT COUNT(*) FROM problems").fetchone()[0]
+            graveyard_count = conn.execute("SELECT COUNT(*) FROM graveyard").fetchone()[0]
             meta = dict(conn.execute("SELECT key, value FROM meta").fetchall())
         out: dict[str, Any] = {
             "version": __version__,
             "db_path": str(db_path),
             "indexed_problems": total,
+            "graveyard_count": graveyard_count,
+            "degraded_desk": False,
             "last_sync": int(meta["last_sync"]) if "last_sync" in meta else None,
             "last_fast_refresh": int(meta["last_fast_refresh"]) if "last_fast_refresh" in meta else None,
             "team_dir": str(team_dir),
@@ -730,6 +1092,7 @@ def _handle_tool_inner(
                 if isinstance(raw_desk, dict):
                     top = raw_desk.get("top")
                     solved = raw_desk.get("solved")
+                    out["degraded_desk"] = detect_degraded_desk(raw_desk)
                     out["live_desk"] = {
                         "deskOnline": raw_desk.get("deskOnline"),
                         "catalog": raw_desk.get("catalog"),
@@ -770,7 +1133,16 @@ def _handle_tool_inner(
         )
 
     if name == "lts_refresh_live":
-        return refresh_fast(db_path=db_path, site=site, force=_opt_bool(args, "force", False))
+        res = refresh_fast(
+            db_path=db_path,
+            site=site,
+            force=_opt_bool(args, "force", False),
+            include_graveyard=True,
+        )
+        if "graveyard_count" not in res:
+            with closing(connect(db_path)) as conn:
+                res["graveyard_count"] = conn.execute("SELECT COUNT(*) FROM graveyard").fetchone()[0]
+        return res
 
     if name == "lts_find_problems":
         kind_raw = args.get("kind")
@@ -805,9 +1177,16 @@ def _handle_tool_inner(
 
     if name == "lts_problem_state":
         pid = _require_str(args, "problem_id")
+        offset = _opt_int(args, "offset", 0)
+        if offset < 0:
+            raise ValueError("argument offset must be >= 0")
+        max_bytes = _opt_optional_int(args, "max_bytes")
+        if max_bytes is not None and max_bytes <= 0:
+            raise ValueError("argument max_bytes must be > 0")
         with closing(connect(db_path)) as conn:
             local = get_problem(conn, pid)
             solved_elsewhere_url = get_solved_elsewhere(conn, pid)
+            graveyard_info = get_graveyard_info(conn, pid)
         live_item: dict[str, Any] | None = None
         live_status = "skipped"
         live_error: str | None = None
@@ -881,6 +1260,8 @@ def _handle_tool_inner(
             "solved_elsewhere_url": solved_elsewhere_url or (local.get("solved_elsewhere_url") if local else "") or None,
             "checked_at": int(time.time()),
         }
+        if graveyard_info is not None:
+            out["graveyard"] = graveyard_info
         if include_skeleton:
             if not _SAFE_PROBLEM_ID_RE.fullmatch(pid) or ".." in pid or pid == ".":
                 out["statement_lean_error"] = f"invalid problem_id for GitHub statement path: {pid!r}"
@@ -889,8 +1270,16 @@ def _handle_tool_inner(
                 lean_path = f"{folder}/{pid}.lean"
                 lean_url = f"https://raw.githubusercontent.com/{repo}/main/{lean_path}"
                 try:
-                    out["statement_lean"] = http_get_text(lean_url, timeout=15.0)
+                    full_lean = http_get_text(lean_url, timeout=15.0)
+                    sliced_lean, total_bytes, truncated, next_offset, sha256 = _slice_utf8_bounded(
+                        full_lean, offset, max_bytes
+                    )
+                    out["statement_lean"] = sliced_lean
                     out["statement_lean_path"] = lean_path
+                    out["total_bytes"] = total_bytes
+                    out["truncated"] = truncated
+                    out["next_offset"] = next_offset
+                    out["sha256"] = sha256
                 except urllib.error.HTTPError as e:
                     try:
                         out["statement_lean_error"] = str(e)
@@ -904,17 +1293,25 @@ def _handle_tool_inner(
 
     if name == "lts_submit_preflight":
         pid = _require_str(args, "problem_id")
-        return {
-            "problem_id": pid,
-            "preferred_route": "Site Queue (OMA_SUBMIT) or [batch] PR via tools/oma.sh — avoid opening 1-PR-per-proof to reduce GitHub gitmon throttling.",
-            "checklist": [
-                "Verify problem is open, unflagged, and not already solved/claimed via lts_problem_state.",
-                "No sorry, sorryAx, native_decide, #eval, unsafeBaseIO, or skipKernelTC.",
-                "Theorem signature must match OMA.solution / OMA.disproof exactly.",
-                "If using teammates' lemmas from Teamwork Mode, keep `-- uses board #<n> <lemma> · by @<handle>` comments for credit.",
-            ],
-            "join_url": f"{site}/join",
-        }
+        mode = _opt_str(args, "mode", "auto")
+        raw_lean = args.get("lean_code")
+        if raw_lean is not None and not isinstance(raw_lean, str):
+            raise ValueError("argument lean_code must be a string")
+        raw_fp = args.get("file_path")
+        if raw_fp is not None and not isinstance(raw_fp, str):
+            raise ValueError("argument file_path must be a string")
+        raw_rd = args.get("repo_dir")
+        if raw_rd is not None and not isinstance(raw_rd, str):
+            raise ValueError("argument repo_dir must be a string")
+        return _run_submit_preflight(
+            pid=pid,
+            mode=mode,
+            lean_code=raw_lean or "",
+            file_path=(raw_fp or "").strip(),
+            repo_dir=(raw_rd or "").strip(),
+            site=site,
+            db_path=db_path,
+        )
 
     if name == "lts_check_competing_prs":
         pid = _require_str(args, "problem_id")
@@ -964,8 +1361,11 @@ def _handle_tool_inner(
     if name == "lts_triage_batch":
         pids = _require_str_list(args, "problem_ids", max_items=6)
         check_prs = _opt_bool(args, "check_prs", True)
+        check_upstream_fc = _opt_bool(args, "check_upstream_fc", False)
         local_by_pid: dict[str, dict[str, Any] | None] = {}
         elsewhere_by_pid: dict[str, str | None] = {}
+        graveyard_by_pid: dict[str, dict[str, Any] | None] = {}
+        fc_res: dict[str, Any] | None = None
         pr_check_ok: bool | None = None
         pr_check_error: str | None = None
         prs_by_pid: dict[str, list[dict[str, Any]]] = {pid: [] for pid in pids}
@@ -974,6 +1374,7 @@ def _handle_tool_inner(
             for pid in pids:
                 local_by_pid[pid] = get_problem(conn, pid)
                 elsewhere_by_pid[pid] = get_solved_elsewhere(conn, pid)
+                graveyard_by_pid[pid] = get_graveyard_info(conn, pid)
 
             if check_prs:
                 searchable: list[tuple[str, str]] = []
@@ -1044,6 +1445,9 @@ def _handle_tool_inner(
                             else:
                                 pr_check_ok = len(unverified_reason_by_pid) == 0
 
+            if check_upstream_fc:
+                fc_res = check_upstream_fc_prs(conn, pids)
+
         results: list[dict[str, Any]] = []
         for pid in pids:
             local = local_by_pid[pid]
@@ -1063,18 +1467,25 @@ def _handle_tool_inner(
             except ValueError:
                 team = None
             safe_to_attempt = len(blocked_reasons) == 0
-            results.append(
-                {
-                    "problem_id": pid,
-                    "indexed": local is not None,
-                    "safe_to_attempt": safe_to_attempt,
-                    "claimable": safe_to_attempt,
-                    "blocked_reasons": blocked_reasons,
-                    "competing_prs": competing_prs,
-                    "has_team_plan": team is not None,
-                    "difficulty": local.get("difficulty") if local else None,
-                }
-            )
+            item_entry: dict[str, Any] = {
+                "problem_id": pid,
+                "indexed": local is not None,
+                "safe_to_attempt": safe_to_attempt,
+                "claimable": safe_to_attempt,
+                "blocked_reasons": blocked_reasons,
+                "competing_prs": competing_prs,
+                "has_team_plan": team is not None,
+                "difficulty": local.get("difficulty") if local else None,
+            }
+            gy = graveyard_by_pid.get(pid)
+            if gy is not None:
+                item_entry["graveyard"] = gy
+                if gy.get("routing_hint") is not None:
+                    item_entry["routing_hint"] = gy["routing_hint"]
+            if fc_res is not None:
+                fc_matches = fc_res.get("matches") if isinstance(fc_res.get("matches"), dict) else {}
+                item_entry["upstream_fc_prs"] = fc_matches.get(pid, [])
+            results.append(item_entry)
         out = {
             "count": len(results),
             "pr_check_ok": pr_check_ok,
@@ -1082,6 +1493,14 @@ def _handle_tool_inner(
         }
         if pr_check_error is not None:
             out["pr_check_error"] = pr_check_error
+        if fc_res is not None:
+            out["upstream_fc_check"] = {
+                "ok": fc_res.get("ok"),
+                "repo": fc_res.get("repo"),
+                "total_prs": fc_res.get("total_prs", 0),
+            }
+            if not fc_res.get("ok") and fc_res.get("error"):
+                out["upstream_fc_check"]["error"] = fc_res.get("error")
         return out
 
     if name == "lts_science_problems":
@@ -1423,6 +1842,11 @@ def _handle_tool_inner(
                 "Check for empty-domain or vacuous-assumption bugs",
                 "Check literature to verify result was not already known",
             ],
+            "review_checklist": [
+                "3-reviewer cross-verification: confirm statement faithfulness across independent reviewers before confirming.",
+                "Vacuity probe: test False / N=0,1 / empty-domain edge cases to catch vacuously true statements.",
+                "PR base diff vs latest-commit: inspect the full PR diff against base:main, not just the latest commit.",
+            ],
         }
         if not items:
             out["hint"] = (
@@ -1431,6 +1855,20 @@ def _handle_tool_inner(
                 else "No solved unconfirmed review candidates found in local index. Try lts_sync(kind='all') or lts_refresh_live, or clear the source filter."
             )
         return out
+
+    if name == "lts_ci_snapshot":
+        ci_repo = _opt_str(args, "repo", "lefttosolve2/open-math-agents")
+        run_id = _opt_optional_int(args, "run_id")
+        workflow = _opt_str(args, "workflow", "")
+        configured_timeout_minutes = _opt_optional_int(args, "configured_timeout_minutes")
+        if configured_timeout_minutes is not None and configured_timeout_minutes <= 0:
+            raise ValueError("argument configured_timeout_minutes must be > 0")
+        return _run_ci_snapshot(
+            repo=ci_repo,
+            run_id=run_id,
+            workflow=workflow,
+            configured_timeout_minutes=configured_timeout_minutes,
+        )
 
     raise ValueError(f"unknown tool: {name}")
 

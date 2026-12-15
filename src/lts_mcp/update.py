@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import sqlite3
@@ -45,6 +46,48 @@ def _version_key(v: str) -> tuple[int, ...]:
     return tuple(parts)
 
 
+def compute_skills_tree_sha(skills_dir: Path | str | None = None) -> dict[str, Any]:
+    """Deterministically SHA256-hash all SKILL.md files under skills/ and detect git edits."""
+    target_dir = Path(skills_dir) if skills_dir is not None else (Path(__file__).resolve().parents[2] / "skills")
+    skills_sha: str | None = None
+    skill_files = 0
+    if target_dir.is_dir():
+        entries = sorted(
+            ((p.relative_to(target_dir).as_posix(), p) for p in target_dir.rglob("SKILL.md") if p.is_file()),
+            key=lambda item: item[0],
+        )
+        skill_files = len(entries)
+        if entries:
+            tree_hash = hashlib.sha256()
+            for rel_path, file_path in entries:
+                file_sha = hashlib.sha256(file_path.read_bytes()).hexdigest()
+                tree_hash.update(f"{rel_path}\0{file_sha}\n".encode("utf-8"))
+            skills_sha = tree_hash.hexdigest()
+
+    skills_dirty: bool | None = None
+    repo_root = target_dir.parent
+    if (repo_root / ".git").exists():
+        try:
+            proc = subprocess.run(
+                ["git", "status", "--porcelain", "--", str(target_dir)],
+                cwd=str(repo_root),
+                capture_output=True,
+                text=True,
+                check=False,
+                timeout=5,
+            )
+            if proc.returncode == 0:
+                skills_dirty = bool((proc.stdout or "").strip())
+        except (OSError, subprocess.SubprocessError):
+            skills_dirty = None
+
+    return {
+        "skills_sha": skills_sha,
+        "skills_dirty": skills_dirty,
+        "skill_files": skill_files,
+    }
+
+
 def _persist_update_check(db_path: Path, result: dict[str, Any]) -> None:
     try:
         with closing(connect(db_path)) as conn:
@@ -85,6 +128,8 @@ def check_for_update(
         except (sqlite3.Error, ValueError, TypeError, OSError):
             pass
 
+    skills_info = compute_skills_tree_sha()
+
     latest_raw: str | None = None
     try:
         try:
@@ -113,7 +158,10 @@ def check_for_update(
             "status": neg_status,
             "upgrade_cmd": upgrade_cmd,
             "checked_at": now,
+            "skills_sha": skills_info["skills_sha"],
         }
+        if skills_info["skills_dirty"] is not None:
+            neg_result["skills_dirty"] = skills_info["skills_dirty"]
         _persist_update_check(db_path, neg_result)
         return neg_result
 
@@ -128,7 +176,10 @@ def check_for_update(
         "update_available": update_available,
         "upgrade_cmd": upgrade_cmd,
         "checked_at": now,
+        "skills_sha": skills_info["skills_sha"],
     }
+    if skills_info["skills_dirty"] is not None:
+        result["skills_dirty"] = skills_info["skills_dirty"]
     _persist_update_check(db_path, result)
     return result
 

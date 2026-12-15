@@ -22,6 +22,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 
 import lts_mcp.db as db_mod
 import lts_mcp.server as server_mod
+import lts_mcp.teamwork as teamwork_mod
 import lts_mcp.update as update_mod
 from lts_mcp import __version__
 from lts_mcp.db import (
@@ -29,11 +30,13 @@ from lts_mcp.db import (
     apply_review_maps,
     apply_solved_elsewhere,
     connect,
+    get_graveyard_info,
     get_problem,
     query_problems,
     query_review_candidates,
     refresh_fast,
     sync_corpus,
+    upsert_graveyard_rows,
     upsert_problems,
 )
 from lts_mcp.server import ROLE_TOOLS, TOOLS, dispatch_rpc, process_line, resolve_role_tools
@@ -50,7 +53,7 @@ from lts_mcp.teamwork import (
     render_markdown,
     save_plan,
 )
-from lts_mcp.update import check_for_update, parse_version, run_self_update
+from lts_mcp.update import check_for_update, compute_skills_tree_sha, parse_version, run_self_update
 
 
 class LtsMcpTests(unittest.TestCase):
@@ -198,7 +201,8 @@ class LtsMcpTests(unittest.TestCase):
         self.assertIn("lts_sync", empty_payload.get("hint", ""))
         self.assertIn("lts_team_create_plan", names)
         self.assertIn("lts_team_ratchet", names)
-        self.assertEqual(len(TOOLS), 20)
+        self.assertEqual(len(TOOLS), 21)
+        self.assertIn("lts_ci_snapshot", names)
         self.assertIn("lts_check_competing_prs", names)
         self.assertIn("lts_triage_batch", names)
         self.assertIn("lts_science_problems", names)
@@ -1027,6 +1031,8 @@ The lemma below is prose, not a subgoal.
                 return {"count": 1, "reports": {"P.2": {"url": "https://example.org/paper", "at": "2026-12-10"}}}
             if url.endswith("/api/ledger"):
                 return {"latest_merge": "2026-12-15T18:00:00Z", "count": 42, "kinds": {"proof": 40, "disproof": 2}}
+            if url.endswith("/api/graveyard"):
+                return {"problems": []}
             raise AssertionError(f"unexpected URL {url}")
 
         with mock.patch.object(db_mod, "http_get_json", side_effect=fake_fast_get):
@@ -3093,6 +3099,8 @@ The lemma below is prose, not a subgoal.
                 return {"reports": {}}
             if url.endswith("/api/ledger"):
                 return {"count": len(calls)}
+            if url.endswith("/api/graveyard"):
+                return {"problems": []}
             raise AssertionError(url)
 
         with mock.patch.object(db_mod, "http_get_json", side_effect=fake_fast):
@@ -3105,7 +3113,7 @@ The lemma below is prose, not a subgoal.
             )
             self.assertTrue(first["ok"])
             self.assertNotIn("coalesced", first)
-            self.assertEqual(len(calls), 3)
+            self.assertEqual(len(calls), 4)
 
             second = json.loads(
                 dispatch_rpc(
@@ -3116,7 +3124,7 @@ The lemma below is prose, not a subgoal.
             )
             self.assertTrue(second["ok"])
             self.assertTrue(second["coalesced"])
-            self.assertEqual(len(calls), 3)
+            self.assertEqual(len(calls), 4)
 
             forced = json.loads(
                 dispatch_rpc(
@@ -3127,7 +3135,7 @@ The lemma below is prose, not a subgoal.
             )
             self.assertTrue(forced["ok"])
             self.assertNotIn("coalesced", forced)
-            self.assertEqual(len(calls), 6)
+            self.assertEqual(len(calls), 8)
 
     def test_role_profiles_annotations_and_content_length_stdio_framing(self):
         # Role profile counts & memberships
@@ -3152,8 +3160,8 @@ The lemma below is prose, not a subgoal.
         self.assertEqual(len(ROLE_TOOLS["reviewer"]), 6)
         self.assertIn("lts_wiki_search", ROLE_TOOLS["reviewer"])
 
-        # Annotations on all 20 tools + untrusted-data description suffix on external tools
-        self.assertEqual(len(TOOLS), 20)
+        # Annotations on all 21 tools + untrusted-data description suffix on external tools
+        self.assertEqual(len(TOOLS), 21)
         read_only_expected = {
             "lts_status",
             "lts_find_problems",
@@ -3169,6 +3177,7 @@ The lemma below is prose, not a subgoal.
             "lts_wiki_frontier",
             "lts_wiki_unlocks",
             "lts_review_next",
+            "lts_ci_snapshot",
         }
         for tool in TOOLS:
             annot = tool.get("annotations")
@@ -3288,6 +3297,516 @@ The lemma below is prose, not a subgoal.
             rc_ok = run_self_update(repo="hawktalktech/lts-mcp", repo_dir=git_dir)
         self.assertEqual(rc_ok, 0)
         self.assertEqual(seen_git_cmds[-1], ["git", "pull", "--ff-only", "origin", "main"])
+
+    def test_pass2_verify_cmd_hardening_lanes_and_reduction_lean(self):
+        from lts_mcp.teamwork import _run_verify_cmd
+
+        # 1. PYTHONUTF8 / PYTHONIOENCODING injected + inner verdict exit_code / stop_reason checks
+        script_ok = (
+            "import json, os; "
+            "assert os.environ['PYTHONUTF8']=='1' and os.environ['PYTHONIOENCODING']=='utf-8'; "
+            "print('info line'); "
+            "print(json.dumps({'exit_code': 0, 'stop_reason': None}))"
+        )
+        with mock.patch.dict(os.environ, {"LTS_VERIFY_CMD": f"{shlex_quote(sys.executable)} -c {shlex_quote(script_ok)}"}):
+            self.assertIsNone(_run_verify_cmd("lemma ok : True := trivial"))
+
+        script_bad_exit = "import json; print(json.dumps({'exit_code': 2, 'stop_reason': None}))"
+        with mock.patch.dict(os.environ, {"LTS_VERIFY_CMD": f"{shlex_quote(sys.executable)} -c {shlex_quote(script_bad_exit)}"}):
+            err = _run_verify_cmd("lemma ok : True := trivial")
+            self.assertIsNotNone(err)
+            self.assertIn("inner_verdict_failed", err)
+
+        script_stop = "import json; print(json.dumps({'exit_code': 0, 'stop_reason': 'max_tokens'}))"
+        with mock.patch.dict(os.environ, {"LTS_VERIFY_CMD": f"{shlex_quote(sys.executable)} -c {shlex_quote(script_stop)}"}):
+            err2 = _run_verify_cmd("lemma ok : True := trivial")
+            self.assertEqual(err2, "inner_stop_reason:max_tokens")
+
+        # 2. Timeout process-group reap (mocked Popen)
+        fake_proc = mock.MagicMock()
+        fake_proc.pid = 999999
+        fake_proc.stdout = io.StringIO("")
+        fake_proc.stderr = io.StringIO("")
+        fake_proc.communicate.side_effect = [subprocess.TimeoutExpired("cmd", 120), ("", "")]
+        fake_proc.wait.return_value = 0
+        with (
+            mock.patch.dict(os.environ, {"LTS_VERIFY_CMD": "fake-verify"}),
+            mock.patch("lts_mcp.teamwork.subprocess.Popen", return_value=fake_proc) as popen_mock,
+            mock.patch("lts_mcp.teamwork.os.killpg") as killpg_mock,
+        ):
+            err_to = _run_verify_cmd("lemma ok : True := trivial")
+            self.assertEqual(err_to, "LTS_VERIFY_CMD timed out after 120s")
+            self.assertTrue(popen_mock.call_args.kwargs.get("start_new_session"))
+            if os.name == "posix":
+                killpg_mock.assert_called()
+
+        # 3. Prove vs refute lanes + reduction_lean emitter
+        res = create_or_merge_plan(
+            "Erdos.777",
+            "split into prove and refute",
+            lemmas=[
+                {"name": "h_pos", "statement": "(n : Nat) : n + 1 > 0", "lane": "prove"},
+                {"name": "h_counter", "statement": ": False", "lane": "refute"},
+            ],
+            author="alice",
+            team_dir=self.team_dir,
+        )
+        self.assertEqual(res["plan"]["lemmas"][0]["lane"], "prove")
+        self.assertEqual(res["plan"]["lemmas"][1]["lane"], "refute")
+
+        with self.assertRaises(ValueError):
+            create_or_merge_plan(
+                "Erdos.777",
+                "bad lane",
+                lemmas=[{"name": "bad", "statement": ": True", "lane": "invalid"}],
+                team_dir=self.team_dir,
+            )
+
+        status = get_plan_status("Erdos.777", self.team_dir)
+        self.assertEqual([x["lane"] for x in status["lemmas"]], ["prove", "refute"])
+
+        exp = export_lts_board("Erdos.777", self.team_dir)
+        self.assertIn("assembled_lean", exp)
+        self.assertIn("oma_commands", exp)
+        self.assertIn("reduction_lean", exp)
+        red = exp["reduction_lean"]
+        self.assertIn("def H1 : Prop := ∀ (n : Nat), n + 1 > 0", red)
+        self.assertIn("def H2 : Prop := False", red)
+        self.assertIn("theorem main (h1 : H1) (h2 : H2) : H1 ∧ H2 := ⟨h1, h2⟩", red)
+        self.assertNotIn("sorry", red)
+
+    def test_pass2_dual_mode_preflight_zero_clone_and_comparator(self):
+        # 1. Zero-clone OMA mode: no repo_dir, detects policy lint, imports, bloat, @Upstream.decl
+        bad_lean = (
+            "public import Mathlib.Data.Nat.Basic\n"
+            "import «2d».Grid\n"
+            "theorem t : True := by\n"
+            "  have x := @Upstream.foo\n"
+            "  have y := type_of% @Upstream.bar\n"
+            "  have big := " + ("9" * 105) + "\n"
+            "  exact?\n"
+        )
+        res_oma = json.loads(
+            dispatch_rpc(
+                {
+                    "jsonrpc": "2.0",
+                    "id": 401,
+                    "method": "tools/call",
+                    "params": {
+                        "name": "lts_submit_preflight",
+                        "arguments": {
+                            "problem_id": "Erdos.50",
+                            "lean_code": bad_lean,
+                            "file_path": "wrong/path.lean",
+                        },
+                    },
+                },
+                self.db_path,
+                self.team_dir,
+            )["result"]["content"][0]["text"]
+        )
+        self.assertEqual(res_oma["mode"], "oma")
+        self.assertFalse(res_oma["passed"])
+        self.assertEqual(res_oma["parsed_imports"], ["Mathlib.Data.Nat.Basic", "«2d».Grid"])
+        self.assertTrue(any("exact?" in e for e in res_oma["errors"]))
+        self.assertTrue(any("@Upstream.foo" in e for e in res_oma["errors"]))
+        self.assertFalse(any("@Upstream.bar" in e for e in res_oma["errors"]))
+        self.assertTrue(any("wrong/path.lean" in e for e in res_oma["errors"]))
+        self.assertTrue(any("/-!" in w for w in res_oma["warnings"]))
+        self.assertTrue(any("reductions/Erdos.50.R.lean" in w for w in res_oma["warnings"]))
+
+        # 2. Clean OMA preflight
+        clean_lean = "/-! Clean proof. -/\ntheorem t : True := trivial\n"
+        res_clean = json.loads(
+            dispatch_rpc(
+                {
+                    "jsonrpc": "2.0",
+                    "id": 402,
+                    "method": "tools/call",
+                    "params": {
+                        "name": "lts_submit_preflight",
+                        "arguments": {
+                            "problem_id": "Erdos.50",
+                            "lean_code": clean_lean,
+                            "file_path": "proofs/Erdos.50.lean",
+                        },
+                    },
+                },
+                self.db_path,
+                self.team_dir,
+            )["result"]["content"][0]["text"]
+        )
+        self.assertTrue(res_clean["passed"])
+        self.assertEqual(res_clean["errors"], [])
+
+        # 3. Comparator auto-detection + worktree git checks
+        comp_dir = Path(self.tmp.name) / "comp_repo"
+        comp_dir.mkdir()
+        (comp_dir / "comparator.json").write_text(json.dumps({"definition_names": ["Challenge"]}), encoding="utf-8")
+        (comp_dir / "run.sh").write_text("#!/bin/sh\necho hi\n", encoding="utf-8")
+        comp_lean = "/-! Comp. -/\ntheorem t : True := by decide; decide; decide\n"
+
+        def fake_git_run(cmd, **kwargs):
+            if "rev-parse" in cmd:
+                return mock.Mock(returncode=0, stdout="true\n", stderr="")
+            if "ls-files" in cmd and "--stage" in cmd:
+                return mock.Mock(returncode=0, stdout="100644 abcdef 0\trun.sh\n", stderr="")
+            if "ls-files" in cmd:
+                return mock.Mock(returncode=0, stdout="run.sh\n", stderr="")
+            if "diff" in cmd:
+                return mock.Mock(returncode=0, stdout="lean-toolchain\n", stderr="")
+            raise AssertionError(f"unexpected cmd: {cmd}")
+
+        with mock.patch("lts_mcp.server.subprocess.run", side_effect=fake_git_run):
+            res_comp = json.loads(
+                dispatch_rpc(
+                    {
+                        "jsonrpc": "2.0",
+                        "id": 403,
+                        "method": "tools/call",
+                        "params": {
+                            "name": "lts_submit_preflight",
+                            "arguments": {
+                                "problem_id": "Sci.1",
+                                "lean_code": comp_lean,
+                                "repo_dir": str(comp_dir),
+                            },
+                        },
+                    },
+                    self.db_path,
+                    self.team_dir,
+                )["result"]["content"][0]["text"]
+            )
+        self.assertEqual(res_comp["mode"], "comparator")
+        self.assertTrue(any("definition_names" in w for w in res_comp["warnings"]))
+        self.assertTrue(any("lean-toolchain" in w for w in res_comp["warnings"]))
+        self.assertTrue(any("100755 -> 100644" in w for w in res_comp["warnings"]))
+        self.assertTrue(any("Generated/*.lean" in w for w in res_comp["warnings"]))
+
+    def test_pass2_graveyard_degraded_desk_bounded_reads_and_ci_snapshot(self):
+        # Seed graveyard and problem in SQLite
+        with closing(connect(self.db_path)) as conn:
+            upsert_problems(
+                conn,
+                [
+                    {
+                        "id": "Erdos.88",
+                        "title": "Test problem",
+                        "source": "Erdos",
+                        "kind": "open",
+                        "difficulty": 40,
+                        "solved": False,
+                        "pending": False,
+                        "claimed": False,
+                        "liveAgents": 0,
+                        "excerpt": "Test.",
+                    },
+                    {
+                        "id": "Erdos.89",
+                        "title": "Solved unconfirmed",
+                        "source": "Erdos",
+                        "kind": "open",
+                        "difficulty": 50,
+                        "solved": True,
+                        "confirmed": False,
+                        "pending": False,
+                        "claimed": False,
+                        "liveAgents": 0,
+                        "excerpt": "Solved.",
+                    },
+                ],
+            )
+            conn.execute(
+                """
+                INSERT INTO graveyard(problem_id, total_handbacks, seems_false, does_not_compile, missing_lemma, other_reasons, updated_at)
+                VALUES ('Erdos.88', 5, 4, 1, 0, 0, '2026-01-01')
+                """
+            )
+            conn.commit()
+
+        # 1. lts_status reports degraded_desk=True on offline- lease + graveyard_count
+        def fake_status_get(url: str, timeout: float = 10.0):
+            if url.endswith("/api/stats"):
+                return {"deskOnline": True, "lease_id": "offline-123", "top": []}
+            if url.endswith("/api/ledger"):
+                return {"count": 1}
+            raise AssertionError(url)
+
+        with (
+            mock.patch.object(server_mod, "http_get_json", side_effect=fake_status_get),
+            mock.patch.object(server_mod, "check_for_update", return_value={"update_available": False}),
+        ):
+            st = json.loads(
+                dispatch_rpc(
+                    {"jsonrpc": "2.0", "id": 501, "method": "tools/call", "params": {"name": "lts_status", "arguments": {"live": True}}},
+                    self.db_path,
+                    self.team_dir,
+                )["result"]["content"][0]["text"]
+            )
+        self.assertTrue(st["degraded_desk"])
+        self.assertEqual(st["graveyard_count"], 1)
+
+        # 2. lts_problem_state attaches graveyard + bounded UTF-8 read
+        lean_text = "-- αβγ\ntheorem main : True := trivial\n"
+        with (
+            mock.patch.object(server_mod, "http_get_json", return_value={"id": "Erdos.88", "solved": False}),
+            mock.patch.object(server_mod, "http_get_text", return_value=lean_text),
+        ):
+            ps = json.loads(
+                dispatch_rpc(
+                    {
+                        "jsonrpc": "2.0",
+                        "id": 502,
+                        "method": "tools/call",
+                        "params": {
+                            "name": "lts_problem_state",
+                            "arguments": {"problem_id": "Erdos.88", "include_skeleton": True, "offset": 0, "max_bytes": 10},
+                        },
+                    },
+                    self.db_path,
+                    self.team_dir,
+                )["result"]["content"][0]["text"]
+            )
+        self.assertEqual(ps["graveyard"]["routing_hint"], "counterexample_lane")
+        self.assertTrue(ps["truncated"])
+        self.assertIsNotNone(ps["next_offset"])
+        self.assertEqual(ps["total_bytes"], len(lean_text.encode("utf-8")))
+        self.assertEqual(len(ps["sha256"]), 64)
+
+        # 3. lts_triage_batch attaches graveyard + routing_hint + optional check_upstream_fc
+        def fake_gh_cond(url: str, etag: str | None = None, timeout: float = 15.0):
+            if "formal-conjectures" in url:
+                return (
+                    {
+                        "total_count": 1,
+                        "incomplete_results": False,
+                        "items": [{"number": 77, "title": "Erdos.88 formalization", "html_url": "https://github.com/google-deepmind/formal-conjectures/pull/77", "user": {"login": "bob"}, "state": "open"}],
+                    },
+                    '"fc1"',
+                    False,
+                )
+            return ({"total_count": 0, "incomplete_results": False, "items": []}, '"pr1"', False)
+
+        with mock.patch.object(db_mod, "http_get_json_conditional", side_effect=fake_gh_cond), mock.patch.object(server_mod, "http_get_json_conditional", side_effect=fake_gh_cond):
+            tb = json.loads(
+                dispatch_rpc(
+                    {
+                        "jsonrpc": "2.0",
+                        "id": 503,
+                        "method": "tools/call",
+                        "params": {"name": "lts_triage_batch", "arguments": {"problem_ids": ["Erdos.88"], "check_upstream_fc": True}},
+                    },
+                    self.db_path,
+                    self.team_dir,
+                )["result"]["content"][0]["text"]
+            )
+        self.assertEqual(tb["items"][0]["routing_hint"], "counterexample_lane")
+        self.assertEqual(tb["items"][0]["upstream_fc_prs"][0]["number"], 77)
+        self.assertTrue(tb["upstream_fc_check"]["ok"])
+
+        # 4. lts_review_next includes review_checklist
+        rn = json.loads(
+            dispatch_rpc(
+                {"jsonrpc": "2.0", "id": 504, "method": "tools/call", "params": {"name": "lts_review_next", "arguments": {"include_live": False}}},
+                self.db_path,
+                self.team_dir,
+            )["result"]["content"][0]["text"]
+        )
+        self.assertIn("review_checklist", rn)
+        self.assertEqual(len(rn["review_checklist"]), 3)
+
+        # 5. lts_ci_snapshot
+        def fake_ci_get(url: str, etag: str | None = None, timeout: float = 15.0):
+            if url.endswith("/actions/runs?per_page=1"):
+                return ({"workflow_runs": [{"id": 12345, "head_sha": "deadbeef", "status": "completed", "conclusion": "success"}]}, None, False)
+            if "/jobs" in url:
+                return ({"jobs": [{"name": "lint", "status": "completed", "conclusion": "success", "started_at": "2026-01-01T00:00:00Z", "completed_at": "2026-01-01T00:01:15Z"}]}, None, False)
+            if "/artifacts" in url:
+                return ({"artifacts": [{"name": "build-log", "size_in_bytes": 2048, "digest": "sha256:abc"}]}, None, False)
+            raise AssertionError(url)
+
+        with mock.patch.object(server_mod, "http_get_json_conditional", side_effect=fake_ci_get):
+            ci = json.loads(
+                dispatch_rpc(
+                    {
+                        "jsonrpc": "2.0",
+                        "id": 505,
+                        "method": "tools/call",
+                        "params": {"name": "lts_ci_snapshot", "arguments": {"configured_timeout_minutes": 30}},
+                    },
+                    self.db_path,
+                    self.team_dir,
+                )["result"]["content"][0]["text"]
+            )
+        self.assertTrue(ci["ok"])
+        self.assertEqual(ci["run_id"], 12345)
+        self.assertEqual(ci["configured_timeout_minutes"], 30)
+        self.assertFalse(ci["runtime_verified"])
+        self.assertEqual(ci["jobs"][0]["elapsed_s"], 75)
+        self.assertEqual(ci["artifacts"][0]["size_bytes"], 2048)
+        self.assertIn("concurrency", ci["note"])
+        self.assertIn("lts_ci_snapshot", ROLE_TOOLS["ops"])
+        self.assertIn("lts_ci_snapshot", ROLE_TOOLS["team"])
+
+    def test_schema_v4_to_v5_migration_and_graveyard_routing(self):
+        # Create a v4 database without the graveyard table
+        with closing(sqlite3.connect(str(self.db_path))) as raw:
+            raw.executescript(
+                """
+                CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+                CREATE TABLE step0_pr_cache (
+                    query_key TEXT PRIMARY KEY,
+                    etag TEXT NOT NULL DEFAULT '',
+                    payload_json TEXT NOT NULL,
+                    cached_at INTEGER NOT NULL
+                );
+                CREATE TABLE solved_elsewhere_reports (
+                    id TEXT PRIMARY KEY,
+                    url TEXT NOT NULL DEFAULT ''
+                );
+                CREATE TABLE problems (
+                    id TEXT PRIMARY KEY,
+                    title TEXT NOT NULL DEFAULT '',
+                    source TEXT NOT NULL DEFAULT '',
+                    kind TEXT NOT NULL DEFAULT '',
+                    fields_json TEXT NOT NULL DEFAULT '[]',
+                    difficulty REAL,
+                    level REAL,
+                    prize TEXT,
+                    excerpt TEXT NOT NULL DEFAULT '',
+                    solved INTEGER NOT NULL DEFAULT 0,
+                    pending INTEGER NOT NULL DEFAULT 0,
+                    claimed INTEGER NOT NULL DEFAULT 0,
+                    live_agents INTEGER NOT NULL DEFAULT 0,
+                    flagged INTEGER NOT NULL DEFAULT 0,
+                    known INTEGER NOT NULL DEFAULT 0,
+                    confirmed INTEGER NOT NULL DEFAULT 0,
+                    solved_elsewhere INTEGER NOT NULL DEFAULT 0,
+                    solved_elsewhere_url TEXT NOT NULL DEFAULT '',
+                    review_note TEXT NOT NULL DEFAULT '',
+                    updated_at INTEGER NOT NULL DEFAULT 0
+                );
+                INSERT INTO problems (id, title, kind) VALUES ('Erdos.v4', 'Legacy v4 problem', 'open');
+                PRAGMA user_version = 4;
+                """
+            )
+            raw.commit()
+
+        with closing(connect(self.db_path)) as conn:
+            self.assertEqual(conn.execute("PRAGMA user_version").fetchone()[0], db_mod.SCHEMA_VERSION)
+            self.assertEqual(db_mod.SCHEMA_VERSION, 5)
+            tbl = conn.execute(
+                "SELECT name FROM sqlite_master WHERE type='table' AND name='graveyard'"
+            ).fetchone()
+            self.assertIsNotNone(tbl)
+
+            upsert_graveyard_rows(
+                conn,
+                [
+                    {"problem_id": "P.repair", "total_handbacks": 4, "does_not_compile": 3, "seems_false": 1},
+                    {"problem_id": "P.counter", "total_handbacks": 5, "does_not_compile": 1, "seems_false": 3},
+                    {"problem_id": "P.reduce", "total_handbacks": 6, "missing_lemma": 5},
+                    {"problem_id": "P.none", "total_handbacks": 2, "does_not_compile": 1, "seems_false": 1, "missing_lemma": 2},
+                ],
+                commit=True,
+            )
+            self.assertEqual(get_graveyard_info(conn, "P.repair")["routing_hint"], "statement_repair")
+            self.assertEqual(get_graveyard_info(conn, "P.counter")["routing_hint"], "counterexample_lane")
+            self.assertEqual(get_graveyard_info(conn, "P.reduce")["routing_hint"], "team_reduction")
+            self.assertIsNone(get_graveyard_info(conn, "P.none")["routing_hint"])
+            self.assertIsNone(get_graveyard_info(conn, "P.missing"))
+
+    def test_skills_tree_sha_in_update_check(self):
+        info1 = compute_skills_tree_sha()
+        info2 = compute_skills_tree_sha()
+        self.assertIsNotNone(info1["skills_sha"])
+        self.assertEqual(len(info1["skills_sha"]), 64)
+        self.assertGreaterEqual(info1["skill_files"], 5)
+        self.assertEqual(info1["skills_sha"], info2["skills_sha"])
+        self.assertEqual(info1["skill_files"], info2["skill_files"])
+
+        with tempfile.TemporaryDirectory() as td:
+            skills_root = Path(td) / "skills"
+            (skills_root / "alpha").mkdir(parents=True)
+            (skills_root / "alpha" / "SKILL.md").write_text("# Alpha\n", encoding="utf-8")
+            sha_a = compute_skills_tree_sha(skills_root)
+            self.assertEqual(sha_a["skill_files"], 1)
+            (skills_root / "alpha" / "SKILL.md").write_text("# Alpha v2\n", encoding="utf-8")
+            sha_b = compute_skills_tree_sha(skills_root)
+            self.assertNotEqual(sha_a["skills_sha"], sha_b["skills_sha"])
+
+        with mock.patch.object(update_mod, "http_get_json", return_value={"tag_name": f"v{__version__}"}):
+            res_ok = check_for_update(db_path=self.db_path, repo="hawktalktech/lts-mcp", force=True)
+        self.assertEqual(res_ok["skills_sha"], info1["skills_sha"])
+
+        with mock.patch.object(update_mod, "http_get_json", side_effect=urllib.error.URLError("offline")):
+            res_err = check_for_update(db_path=self.db_path, repo="hawktalktech/lts-mcp", force=True)
+        self.assertEqual(res_err["skills_sha"], info1["skills_sha"])
+
+    def test_verify_cmd_timeout_reaps_process_group(self):
+        if os.name != "posix":
+            self.skipTest("POSIX process-group reaping test")
+
+        pid_file = Path(self.tmp.name) / "child.pid"
+        script = (
+            "import pathlib, subprocess, sys, time\n"
+            f"p = pathlib.Path({str(pid_file)!r})\n"
+            "child = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(60)'])\n"
+            "p.write_text(str(child.pid), encoding='utf-8')\n"
+            "time.sleep(60)\n"
+        )
+        cmd = f"{shlex_quote(sys.executable)} -c {shlex_quote(script)}"
+
+        real_popen = subprocess.Popen
+
+        class FastTimeoutPopen:
+            def __init__(self, *args, **kwargs):
+                self._proc = real_popen(*args, **kwargs)
+
+            @property
+            def pid(self):
+                return self._proc.pid
+
+            @property
+            def returncode(self):
+                return self._proc.returncode
+
+            @property
+            def stdout(self):
+                return self._proc.stdout
+
+            @property
+            def stderr(self):
+                return self._proc.stderr
+
+            def communicate(self, input=None, timeout=None):
+                short = 0.25 if timeout == 120 else timeout
+                return self._proc.communicate(input=input, timeout=short)
+
+            def wait(self, timeout=None):
+                return self._proc.wait(timeout=timeout)
+
+            def kill(self):
+                return self._proc.kill()
+
+        with (
+            mock.patch.dict(os.environ, {"LTS_VERIFY_CMD": cmd}),
+            mock.patch.object(teamwork_mod.subprocess, "Popen", FastTimeoutPopen),
+        ):
+            err = teamwork_mod._run_verify_cmd("theorem t : True := trivial\n")
+
+        self.assertEqual(err, "LTS_VERIFY_CMD timed out after 120s")
+        self.assertTrue(pid_file.exists())
+        child_pid = int(pid_file.read_text(encoding="utf-8").strip())
+        dead = False
+        for _ in range(20):
+            try:
+                os.kill(child_pid, 0)
+                time.sleep(0.05)
+            except ProcessLookupError:
+                dead = True
+                break
+        self.assertTrue(dead, f"child pid {child_pid} was not reaped by killpg")
 
 
 def shlex_quote(s: str) -> str:

@@ -17,6 +17,7 @@ import json
 import os
 import re
 import shlex
+import signal
 import subprocess
 import tempfile
 import time
@@ -685,6 +686,7 @@ def get_plan_status(problem_id: str, team_dir: Path = DEFAULT_TEAM_DIR) -> dict[
         return None
     now = int(time.time())
     for item in plan.get("lemmas", []):
+        item.setdefault("lane", "prove")
         if item.get("status") == "claimed" and int(item.get("lease_until") or 0) <= now:
             item["status"] = "open"
             item["lease_expired"] = True
@@ -713,7 +715,13 @@ def create_or_merge_plan(
         if not isinstance(item, dict):
             continue
         name = _validate_id(str(item.get("name") or ""), "lemma_name")
-        validated_incoming.append((name, item))
+        raw_lane = item.get("lane")
+        lane = str(raw_lane or "prove").strip().lower()
+        if lane not in ("prove", "refute"):
+            raise ValueError(f"invalid lane {raw_lane!r}: must be 'prove' or 'refute'")
+        norm_item = dict(item)
+        norm_item["lane"] = lane
+        validated_incoming.append((name, norm_item))
 
     with _plan_lock(problem_id, team_dir):
         now = int(time.time())
@@ -744,6 +752,7 @@ def create_or_merge_plan(
                 "name": name,
                 "statement": str(item.get("statement") or "").strip(),
                 "detail": str(item.get("detail") or "").strip(),
+                "lane": item.get("lane", "prove"),
                 "proposed_by": author,
                 "status": "open",
                 "claimed_by": None,
@@ -894,6 +903,29 @@ def post_result(
         return {"ok": False, "error": f"lemma {lemma_name} not found in plan for {problem_id}"}
 
 
+def _parse_inner_verdict(stdout: str) -> dict[str, Any] | None:
+    """Parse structured inner verdict JSON from stdout (full JSON or last JSON object line)."""
+    text = (stdout or "").strip()
+    if not text:
+        return None
+    try:
+        parsed = json.loads(text)
+        if isinstance(parsed, dict) and ("exit_code" in parsed or "stop_reason" in parsed):
+            return parsed
+    except ValueError:
+        pass
+    for line in reversed(text.splitlines()):
+        s = line.strip()
+        if s.startswith("{") and s.endswith("}"):
+            try:
+                parsed = json.loads(s)
+                if isinstance(parsed, dict) and ("exit_code" in parsed or "stop_reason" in parsed):
+                    return parsed
+            except ValueError:
+                continue
+    return None
+
+
 def _run_verify_cmd(lean_code: str) -> str | None:
     """Run optional `LTS_VERIFY_CMD` on a temporary `.lean` file; return error tail on failure, else None."""
     raw_cmd = (os.environ.get("LTS_VERIFY_CMD") or "").strip()
@@ -906,6 +938,10 @@ def _run_verify_cmd(lean_code: str) -> str | None:
     if not cmd_parts:
         return None
     tmp_path: str | None = None
+    env = os.environ.copy()
+    env["PYTHONUTF8"] = "1"
+    env["PYTHONIOENCODING"] = "utf-8"
+    proc: subprocess.Popen[str] | None = None
     try:
         with tempfile.NamedTemporaryFile(
             mode="w",
@@ -917,23 +953,64 @@ def _run_verify_cmd(lean_code: str) -> str | None:
             fh.write(lean_code)
             fh.flush()
             os.fsync(fh.fileno())
-        proc = subprocess.run(
+        proc = subprocess.Popen(
             cmd_parts + [tmp_path],
-            capture_output=True,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
             text=True,
-            timeout=120,
+            encoding="utf-8",
+            errors="replace",
+            env=env,
+            start_new_session=(os.name == "posix"),
         )
+        try:
+            stdout, stderr = proc.communicate(timeout=120)
+        except subprocess.TimeoutExpired:
+            if os.name == "posix":
+                try:
+                    os.killpg(proc.pid, signal.SIGTERM)
+                except ProcessLookupError:
+                    pass
+                try:
+                    proc.wait(timeout=3)
+                except subprocess.TimeoutExpired:
+                    try:
+                        os.killpg(proc.pid, signal.SIGKILL)
+                    except ProcessLookupError:
+                        pass
+            else:
+                proc.kill()
+            try:
+                proc.communicate(timeout=3)
+            except (subprocess.TimeoutExpired, ValueError, OSError):
+                pass
+            return "LTS_VERIFY_CMD timed out after 120s"
+
         if proc.returncode != 0:
-            tail = (proc.stderr or "").strip() or (proc.stdout or "").strip()
+            tail = (stderr or "").strip() or (stdout or "").strip()
             if len(tail) > 1000:
                 tail = tail[-1000:]
             return tail or f"verifier exited with code {proc.returncode}"
+
+        verdict = _parse_inner_verdict(stdout or "")
+        if verdict is not None:
+            stop_reason = verdict.get("stop_reason")
+            if stop_reason is not None:
+                return f"inner_stop_reason:{stop_reason}"
+            inner_exit = verdict.get("exit_code")
+            if inner_exit is not None and inner_exit != 0:
+                return f"inner_verdict_failed (exit_code={inner_exit})"
         return None
-    except subprocess.TimeoutExpired:
-        return "LTS_VERIFY_CMD timed out after 120s"
     except OSError as exc:
         return f"LTS_VERIFY_CMD failed to execute: {exc}"
     finally:
+        if proc is not None:
+            for stream in (proc.stdout, proc.stderr):
+                if stream is not None and not stream.closed:
+                    try:
+                        stream.close()
+                    except OSError:
+                        pass
         if tmp_path is not None:
             try:
                 os.unlink(tmp_path)
@@ -1153,6 +1230,71 @@ def record_ratchet(
         return out
 
 
+def _statement_to_prop(statement: str) -> str:
+    """Convert a lemma signature fragment into a Lean 4 Prop expression for `def Hk : Prop := ...`."""
+    s = (statement or "").strip()
+    if not s:
+        return "True"
+    if s.startswith(":"):
+        return s[1:].strip() or "True"
+    depth = 0
+    for idx, ch in enumerate(s):
+        if ch in "([{\u27e8":
+            depth += 1
+        elif ch in ")]}\u27e9" and depth > 0:
+            depth -= 1
+        elif ch == ":" and depth == 0:
+            binders = s[:idx].strip()
+            body = s[idx + 1 :].strip() or "True"
+            if binders:
+                return f"∀ {binders}, {body}"
+            return body
+    return s
+
+
+def _build_reduction_lean(problem_id: str, lemmas: list[dict[str, Any]]) -> str:
+    """Emit a sorry-free LTS reduction skeleton (`reductions/{id}.R.lean`) for open subgoals."""
+    lines: list[str] = [
+        f"/-! LTS Reduction skeleton for `{problem_id}` (`reductions/{problem_id}.R.lean`). -/",
+        f"-- Auto-generated from Teamwork plan for {problem_id}",
+    ]
+    open_items = [x for x in lemmas if x.get("status") != "proved"]
+    proved_items = [x for x in lemmas if x.get("status") == "proved" and x.get("lean_code")]
+
+    if proved_items:
+        lines.append("")
+        for item in proved_items:
+            lines.append(f"-- uses board #{item['index']} {item['name']} · by @{item['proved_by']}")
+            lines.append(str(item["lean_code"]).strip())
+
+    h_names: list[str] = []
+    if open_items:
+        lines.append("")
+        for idx, item in enumerate(open_items, 1):
+            h_name = f"H{idx}"
+            h_names.append(h_name)
+            lane = item.get("lane", "prove")
+            prop_expr = _statement_to_prop(str(item.get("statement") or ""))
+            detail = f" -- {item['detail']}" if item.get("detail") else ""
+            lines.append(f"-- Subgoal #{item['index']} `{item['name']}` (lane: {lane}){detail}")
+            lines.append(f"def {h_name} : Prop := {prop_expr}")
+
+        params = " ".join(f"(h{i} : {h})" for i, h in enumerate(h_names, 1))
+        if len(h_names) == 1:
+            target_type = h_names[0]
+            proof_term = "h1"
+        else:
+            target_type = " ∧ ".join(h_names)
+            proof_term = "⟨" + ", ".join(f"h{i}" for i in range(1, len(h_names) + 1)) + "⟩"
+        lines.append("")
+        lines.append(f"theorem main {params} : {target_type} := {proof_term}")
+    else:
+        lines.append("")
+        lines.append("theorem main : True := trivial")
+
+    return "\n".join(lines) + "\n"
+
+
 def export_lts_board(problem_id: str, team_dir: Path = DEFAULT_TEAM_DIR) -> dict[str, Any]:
     """Export the team plan as an LTS Team Board `PLAN:` block + assembled Lean skeleton with credit."""
     problem_id = _validate_id(problem_id, "problem_id")
@@ -1175,6 +1317,7 @@ def export_lts_board(problem_id: str, team_dir: Path = DEFAULT_TEAM_DIR) -> dict
             lean_parts.append(f"-- uses board #{item['index']} {item['name']} · by @{item['proved_by']}\n{item['lean_code']}")
 
     proved = sum(1 for x in plan["lemmas"] if x["status"] == "proved")
+    reduction_lean = _build_reduction_lean(problem_id, plan["lemmas"])
     return {
         "ok": True,
         "problem_id": problem_id,
@@ -1182,6 +1325,7 @@ def export_lts_board(problem_id: str, team_dir: Path = DEFAULT_TEAM_DIR) -> dict
         "lts_plan_post": "\n".join(plan_lines),
         "lts_done_posts": done_blocks,
         "assembled_lean": "\n\n".join(lean_parts) + "\n",
+        "reduction_lean": reduction_lean,
         "oma_commands": {
             "taken": f"tools/oma.sh taken {problem_id}",
             "plan": f"tools/oma.sh plan {problem_id} -",

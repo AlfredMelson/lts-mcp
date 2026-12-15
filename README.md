@@ -124,6 +124,12 @@ Hard Math, Physics, and Biology problems rarely yield to a single one-shot promp
 
 ### What's New (Updates)
 
+- **`v0.1.3` (Negative Memory, Dual-Mode Preflight, Ratchet Hardening & Modular Skills):**
+  - **Dual-mode (`oma` vs `comparator`) & zero-clone-safe `lts_submit_preflight`:** Enforces line-1 import, `@Upstream.decl` value-position ban, `public`/`meta`/`«2d»` import parser, `comparator.json` hole check, and `lake-manifest.json` & `100755` permission guards.
+  - **Shared negative memory:** `/graveyard` ingestion + auto-routing hints (`statement_repair`, `counterexample_lane`, `team_reduction`) in `lts_problem_state`/`lts_triage_batch`, optional upstream `formal-conjectures` STEP 0 PR check, and `degraded_desk` detection in `lts_status`.
+  - **Hardened `lts_team_ratchet` & native reduction emitter:** Inner `exit_code`/`stop_reason` JSON verdict check, POSIX `killpg` zombie process-group reaping, `PYTHONUTF8=1`, native LTS `reductions/{id}.R.lean` emitter, and Prove/Refute subgoal lanes.
+  - **Compact `lts_ci_snapshot` & Skills integrity:** Added `lts_ci_snapshot` to `ops` and `team` (21 tools total, 6–10 per role) + deterministic `SKILL.md` Tree-SHA version check in `lts-mcp --check-update`.
+  - **4 new modular Skills:** Added `lts-lean-proof-hygiene`, `lts-verifier-comparator`, `lts-paper-and-pr-audit`, and `lts-science-certified`.
 - **`v0.1.2` (PyPI + Professionalism Release):**
   - Unified `v0.1.2` across PyPI (`pip install lts-mcp`), GitHub Releases, and `User-Agent` header.
   - Restructured README into a plain-English human guide at the top and a compact `FOR AI AGENTS` reference below.
@@ -173,12 +179,12 @@ Key environment variables:
 |---|---:|---|
 | `solver` | 9 | `lts_find_problems`, `lts_triage_batch`, `lts_problem_state`, `lts_check_competing_prs`, `lts_wiki_search`, `lts_wiki_decl`, `lts_wiki_unlocks`, `lts_submit_preflight`, `lts_team_ratchet` |
 | `reviewer` | 6 | `lts_review_next`, `lts_problem_state`, `lts_wiki_decl`, `lts_wiki_search`, `lts_check_competing_prs`, `lts_status` |
-| `team` | 8 | `lts_wiki_frontier`, `lts_problem_state`, `lts_team_create_plan`, `lts_team_status`, `lts_team_claim_lemma`, `lts_team_post_result`, `lts_team_ratchet`, `lts_team_export_plan` |
+| `team` | 9 | `lts_wiki_frontier`, `lts_problem_state`, `lts_team_create_plan`, `lts_team_status`, `lts_team_claim_lemma`, `lts_team_post_result`, `lts_team_ratchet`, `lts_team_export_plan`, `lts_ci_snapshot` |
 | `science` | 10 | `lts_science_problems`, `lts_status`, `lts_problem_state`, `lts_triage_batch`, `lts_team_create_plan`, `lts_team_status`, `lts_team_claim_lemma`, `lts_team_post_result`, `lts_team_ratchet`, `lts_submit_preflight` |
-| `ops` | 5 | `lts_status`, `lts_sync`, `lts_refresh_live`, `lts_triage_batch`, `lts_check_competing_prs` |
-| `full` *(default)* | 20 | All 20 tools |
+| `ops` | 6 | `lts_status`, `lts_sync`, `lts_refresh_live`, `lts_triage_batch`, `lts_check_competing_prs`, `lts_ci_snapshot` |
+| `full` *(default)* | 21 | All 21 tools |
 
-### 20-Tool Inventory
+### 21-Tool Inventory
 
 | Tool | Mode | Purpose |
 |---|---|---|
@@ -202,6 +208,7 @@ Key environment variables:
 | `lts_wiki_frontier` | `read-only` | List high-leverage frontier problems and ready reduction leaves |
 | `lts_wiki_unlocks` | `read-only` | List `next`/`ready`/`all` reduction unlocks + optional `/api/reuse` candidates |
 | `lts_review_next` | `read-only` | Pull highest-difficulty solved, unconfirmed, unflagged problems for statement-fidelity audit |
+| `lts_ci_snapshot` | `read-only` | Compact CI run/job/artifact snapshot (`run_id`, `elapsed_s`, `artifacts`, timeout notice) |
 
 ### Operational Invariants (Mandatory)
 
