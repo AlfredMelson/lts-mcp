@@ -150,6 +150,16 @@ class LtsMcpTests(unittest.TestCase):
         self.assertIn("PLAN: induction on n", exp["lts_plan_post"])
         self.assertIn("DONE: board #1 base_case", exp["lts_done_posts"][0])
         self.assertIn("-- uses board #1 base_case · by @agent-b", exp["assembled_lean"])
+        self.assertEqual(
+            exp["oma_commands"],
+            {
+                "taken": "tools/oma.sh taken Erdos.101",
+                "plan": "tools/oma.sh plan Erdos.101 -",
+                "done": ["tools/oma.sh done Erdos.101 1 -"],
+                "bundle_check": "tools/oma.sh bundle Erdos.101 --check",
+                "send_batch": "OMA_SUBMIT=shadow tools/oma.sh send",
+            },
+        )
 
     def test_mcp_jsonrpc_handshake_and_tools(self):
         init = dispatch_rpc({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {}}, self.db_path, self.team_dir)
@@ -180,6 +190,10 @@ class LtsMcpTests(unittest.TestCase):
         self.assertIn("lts_team_create_plan", names)
         self.assertIn("lts_check_competing_prs", names)
         self.assertIn("lts_science_problems", names)
+        self.assertIn("lts_wiki_search", names)
+        self.assertIn("lts_wiki_decl", names)
+        self.assertIn("lts_wiki_frontier", names)
+        self.assertIn("lts_wiki_unlocks", names)
 
         call = dispatch_rpc(
             {
@@ -1105,6 +1119,331 @@ The lemma below is prose, not a subgoal.
             self.assertIn("fast_refresh", sync_res)
             self.assertTrue(sync_res["fast_refresh"]["ok"])
             self.assertEqual(sync_res["fast_refresh"]["live_problems"], 1)
+
+    def test_wiki_search_and_decl_truncation_validation_and_errors(self):
+        seen_urls: list[str] = []
+        long_sig = "(n : Nat) : " + ("x" * 400)
+
+        def fake_wiki_get(url: str, timeout: float = 10.0):
+            seen_urls.append(url)
+            if "/api/search?" in url:
+                return {
+                    "hits": [
+                        {
+                            "id": 446704,
+                            "name": "PrimeSupportProbe.primes_prime",
+                            "kind": "theorem",
+                            "status": "proved",
+                            "private": False,
+                            "problemId": "mo-407205",
+                            "file": "proofs/mo-407205.lean",
+                            "signature": long_sig,
+                            "doc": "Extra field stripped",
+                            "url": "https://example.org/ignored",
+                            "copies": 3,
+                        }
+                    ],
+                    "hasMore": True,
+                }
+            if url.endswith("/api/decl/446704"):
+                return {
+                    "id": 446704,
+                    "name": "PrimeSupportProbe.primes_prime",
+                    "kind": "theorem",
+                    "status": "proved",
+                    "private": False,
+                    "signature": long_sig,
+                    "doc": "Every element of primes is prime.",
+                    "file": "proofs/mo-407205.lean",
+                    "problemId": "mo-407205",
+                    "url": "https://github.com/lefttosolve2/open-math-agents/blob/abc/proofs/mo-407205.lean#L1-L3",
+                    "body": "by exact selected_prime hj",
+                    "imports": ["Mathlib"],
+                }
+            raise AssertionError(f"unexpected URL: {url}")
+
+        with mock.patch.object(server_mod, "http_get_json", side_effect=fake_wiki_get):
+            r_search = dispatch_rpc(
+                {
+                    "jsonrpc": "2.0",
+                    "id": 70,
+                    "method": "tools/call",
+                    "params": {"name": "lts_wiki_search", "arguments": {"query": "prime gap", "limit": 99}},
+                },
+                self.db_path,
+                self.team_dir,
+                wiki="https://wiki.example.test/",
+            )
+            p_search = json.loads(r_search["result"]["content"][0]["text"])
+            self.assertTrue(p_search["ok"])
+            self.assertEqual(p_search["query"], "prime gap")
+            self.assertEqual(p_search["count"], 1)
+            hit = p_search["hits"][0]
+            self.assertEqual(set(hit.keys()), {"id", "name", "kind", "status", "private", "problemId", "file", "signature"})
+            self.assertEqual(len(hit["signature"]), 300)
+            self.assertTrue(hit["signature"].endswith("..."))
+            self.assertEqual(seen_urls[0], "https://wiki.example.test/api/search?q=prime%20gap&limit=30")
+
+            # Lower bound clamping limit=0 -> 1
+            dispatch_rpc(
+                {
+                    "jsonrpc": "2.0",
+                    "id": 71,
+                    "method": "tools/call",
+                    "params": {"name": "lts_wiki_search", "arguments": {"query": "x", "limit": 0}},
+                },
+                self.db_path,
+                self.team_dir,
+            )
+            self.assertTrue(seen_urls[1].endswith("limit=1"))
+
+            r_decl = dispatch_rpc(
+                {
+                    "jsonrpc": "2.0",
+                    "id": 72,
+                    "method": "tools/call",
+                    "params": {"name": "lts_wiki_decl", "arguments": {"decl_id": 446704}},
+                },
+                self.db_path,
+                self.team_dir,
+                wiki="https://wiki.example.test/",
+            )
+            p_decl = json.loads(r_decl["result"]["content"][0]["text"])
+            self.assertTrue(p_decl["ok"])
+            decl = p_decl["decl"]
+            self.assertEqual(
+                set(decl.keys()),
+                {"id", "name", "kind", "status", "private", "signature", "doc", "file", "problemId", "url"},
+            )
+            self.assertEqual(decl["signature"], long_sig)
+            self.assertNotIn("body", decl)
+            self.assertNotIn("imports", decl)
+            self.assertEqual(seen_urls[2], "https://wiki.example.test/api/decl/446704")
+
+        # Invalid decl_id values return isError=True
+        for bad_decl_args in [{}, {"decl_id": 0}, {"decl_id": -3}, {"decl_id": True}, {"decl_id": "abc"}]:
+            r_bad = dispatch_rpc(
+                {
+                    "jsonrpc": "2.0",
+                    "id": 73,
+                    "method": "tools/call",
+                    "params": {"name": "lts_wiki_decl", "arguments": bad_decl_args},
+                },
+                self.db_path,
+                self.team_dir,
+            )
+            self.assertTrue(r_bad["result"]["isError"], bad_decl_args)
+            self.assertIn("decl_id", r_bad["result"]["content"][0]["text"])
+
+        # HTTPError is closed cleanly and returns {"ok": False, "error": ...}
+        for tool_name, tool_args in [
+            ("lts_wiki_search", {"query": "prime"}),
+            ("lts_wiki_decl", {"decl_id": 999999}),
+        ]:
+            fp = io.BytesIO(b"not found")
+            err = urllib.error.HTTPError("https://wiki.lefttosolve.com/api", 404, "Not Found", {}, fp)
+            with mock.patch.object(server_mod, "http_get_json", side_effect=err):
+                r_err = dispatch_rpc(
+                    {"jsonrpc": "2.0", "id": 74, "method": "tools/call", "params": {"name": tool_name, "arguments": tool_args}},
+                    self.db_path,
+                    self.team_dir,
+                )
+            p_err = json.loads(r_err["result"]["content"][0]["text"])
+            self.assertFalse(p_err["ok"])
+            self.assertIn("404", p_err["error"])
+            self.assertTrue(fp.closed)
+
+    def test_wiki_frontier_and_unlocks_with_reuse_and_errors(self):
+        seen_urls: list[str] = []
+        long_stmt = "forall n : Nat, " + ("y" * 300)
+
+        def fake_wiki_get(url: str, timeout: float = 10.0):
+            seen_urls.append(url)
+            if "/api/frontier?" in url:
+                return {
+                    "items": [
+                        {
+                            "problemId": "oeis-a357735",
+                            "title": "OEIS A357735",
+                            "openNeeded": 0,
+                            "ready": 2,
+                            "extraField": "ignored",
+                            "leaves": [
+                                {
+                                    "node": "oeis-a357735.R1.H1",
+                                    "name": "OMA.R_oeis_a357735_R1.H1",
+                                    "file": "reductions/oeis-a357735.R1.lean",
+                                    "declIds": [2607526],
+                                    "statement": long_stmt,
+                                    "sameStatement": [1, 2, 3],
+                                }
+                            ],
+                        }
+                    ]
+                }
+            if "/api/unlocks?" in url:
+                is_ready = "state=ready" in url
+                return {
+                    "items": [
+                        {
+                            "problemId": "oeis-a165659" if is_ready else "ABC.abc",
+                            "title": "Ready target" if is_ready else "ABC conjecture",
+                            "node": "oeis-a165659.R1.H2" if is_ready else "ABC.abc.R1.H2",
+                            "nodeDeclId": 1022847 if is_ready else 828795,
+                            "reduction": {"id": "oeis-a165659.R1" if is_ready else "ABC.abc.R1", "declId": 1022848},
+                            "proof": {"url": "https://github.com/lefttosolve2/open-math-agents/pull/285138"} if is_ready else None,
+                            "nodeStatement": long_stmt,
+                        }
+                    ]
+                }
+            if "/api/reuse?" in url:
+                return {
+                    "candidates": [
+                        {
+                            "problemId": "BealConjecture.beal_conjecture",
+                            "openId": 834242,
+                            "openName": "OMA.open",
+                            "openFile": "reductions/Beal.lean",
+                            "solvedId": 834187,
+                            "solvedName": "OMA.solved",
+                            "proofFile": "proofs/Beal.lean",
+                            "statement": "long ignored statement",
+                        }
+                    ]
+                }
+            raise AssertionError(f"unexpected URL: {url}")
+
+        with mock.patch.object(server_mod, "http_get_json", side_effect=fake_wiki_get):
+            r_front = dispatch_rpc(
+                {
+                    "jsonrpc": "2.0",
+                    "id": 80,
+                    "method": "tools/call",
+                    "params": {"name": "lts_wiki_frontier", "arguments": {"limit": 50}},
+                },
+                self.db_path,
+                self.team_dir,
+            )
+            p_front = json.loads(r_front["result"]["content"][0]["text"])
+            self.assertTrue(p_front["ok"])
+            self.assertEqual(p_front["count"], 1)
+            item = p_front["items"][0]
+            self.assertEqual(set(item.keys()), {"problemId", "title", "openNeeded", "ready", "leaves"})
+            leaf = item["leaves"][0]
+            self.assertEqual(set(leaf.keys()), {"node", "name", "file", "declIds", "statement"})
+            self.assertEqual(len(leaf["statement"]), 250)
+            self.assertTrue(leaf["statement"].endswith("..."))
+            self.assertTrue(seen_urls[0].endswith("/api/frontier?limit=25"))
+
+            # unlocks with state="ready" and include_reuse=True
+            r_un_ready = dispatch_rpc(
+                {
+                    "jsonrpc": "2.0",
+                    "id": 81,
+                    "method": "tools/call",
+                    "params": {"name": "lts_wiki_unlocks", "arguments": {"state": "ready", "limit": 5, "include_reuse": True}},
+                },
+                self.db_path,
+                self.team_dir,
+            )
+            p_un_ready = json.loads(r_un_ready["result"]["content"][0]["text"])
+            self.assertTrue(p_un_ready["ok"])
+            self.assertEqual(p_un_ready["count"], 1)
+            u_item = p_un_ready["items"][0]
+            self.assertEqual(u_item["reduction"], "oeis-a165659.R1")
+            self.assertEqual(u_item["proof"], "https://github.com/lefttosolve2/open-math-agents/pull/285138")
+            self.assertEqual(len(u_item["nodeStatement"]), 250)
+            self.assertTrue(u_item["nodeStatement"].endswith("..."))
+            self.assertEqual(
+                p_un_ready["reuse_candidates"],
+                [
+                    {
+                        "problemId": "BealConjecture.beal_conjecture",
+                        "openId": 834242,
+                        "openName": "OMA.open",
+                        "openFile": "reductions/Beal.lean",
+                        "solvedId": 834187,
+                        "solvedName": "OMA.solved",
+                        "proofFile": "proofs/Beal.lean",
+                    }
+                ],
+            )
+            self.assertTrue(seen_urls[1].endswith("/api/unlocks?state=ready&limit=5"))
+            self.assertTrue(seen_urls[2].endswith("/api/reuse?limit=5"))
+
+            # unlocks with state="" omits state query parameter and proof=None
+            r_un_all = dispatch_rpc(
+                {
+                    "jsonrpc": "2.0",
+                    "id": 82,
+                    "method": "tools/call",
+                    "params": {"name": "lts_wiki_unlocks", "arguments": {"state": "", "limit": 99}},
+                },
+                self.db_path,
+                self.team_dir,
+            )
+            p_un_all = json.loads(r_un_all["result"]["content"][0]["text"])
+            self.assertTrue(p_un_all["ok"])
+            self.assertIsNone(p_un_all["items"][0]["proof"])
+            self.assertNotIn("reuse_candidates", p_un_all)
+            self.assertTrue(seen_urls[3].endswith("/api/unlocks?limit=25"))
+
+        # Invalid state returns isError=True
+        r_bad_state = dispatch_rpc(
+            {
+                "jsonrpc": "2.0",
+                "id": 83,
+                "method": "tools/call",
+                "params": {"name": "lts_wiki_unlocks", "arguments": {"state": "closed"}},
+            },
+            self.db_path,
+            self.team_dir,
+        )
+        self.assertTrue(r_bad_state["result"]["isError"])
+        self.assertIn("state", r_bad_state["result"]["content"][0]["text"])
+
+        # Best-effort /api/reuse failure keeps unlocks ok=True and closes HTTPError
+        reuse_fp = io.BytesIO(b"reuse down")
+        reuse_err = urllib.error.HTTPError("https://wiki.lefttosolve.com/api/reuse", 503, "Service Unavailable", {}, reuse_fp)
+
+        def fake_reuse_fail(url: str, timeout: float = 10.0):
+            if "/api/unlocks?" in url:
+                return {"items": []}
+            if "/api/reuse?" in url:
+                raise reuse_err
+            raise AssertionError(f"unexpected URL: {url}")
+
+        with mock.patch.object(server_mod, "http_get_json", side_effect=fake_reuse_fail):
+            r_best = dispatch_rpc(
+                {
+                    "jsonrpc": "2.0",
+                    "id": 84,
+                    "method": "tools/call",
+                    "params": {"name": "lts_wiki_unlocks", "arguments": {"include_reuse": True}},
+                },
+                self.db_path,
+                self.team_dir,
+            )
+            p_best = json.loads(r_best["result"]["content"][0]["text"])
+            self.assertTrue(p_best["ok"])
+            self.assertEqual(p_best["reuse_candidates"], [])
+            self.assertIn("503", p_best["reuse_error"])
+            self.assertTrue(reuse_fp.closed)
+
+        # Primary HTTP error on frontier / unlocks closes HTTPError cleanly
+        for tool_name in ("lts_wiki_frontier", "lts_wiki_unlocks"):
+            fp = io.BytesIO(b"bad gateway")
+            err = urllib.error.HTTPError("https://wiki.lefttosolve.com/api", 502, "Bad Gateway", {}, fp)
+            with mock.patch.object(server_mod, "http_get_json", side_effect=err):
+                r_err = dispatch_rpc(
+                    {"jsonrpc": "2.0", "id": 85, "method": "tools/call", "params": {"name": tool_name, "arguments": {}}},
+                    self.db_path,
+                    self.team_dir,
+                )
+            p_err = json.loads(r_err["result"]["content"][0]["text"])
+            self.assertFalse(p_err["ok"])
+            self.assertIn("502", p_err["error"])
+            self.assertTrue(fp.closed)
 
 
 if __name__ == "__main__":

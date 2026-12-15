@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import os
 import sys
 import time
 import urllib.error
@@ -36,6 +37,7 @@ from .teamwork import (
 
 PROTOCOL_VERSION = "2024-11-05"
 SUPPORTED_PROTOCOL_VERSIONS = frozenset({"2024-11-05", "2025-03-26", "2025-06-18"})
+DEFAULT_WIKI = os.environ.get("LTS_WIKI", "https://wiki.lefttosolve.com").rstrip("/")
 
 TOOLS: list[dict[str, Any]] = [
     {
@@ -199,6 +201,51 @@ TOOLS: list[dict[str, Any]] = [
             "properties": {"problem_id": {"type": "string"}},
         },
     },
+    {
+        "name": "lts_wiki_search",
+        "description": "Search the 2.47M-declaration Left to Solve Lean 4 Knowledge Graph (wiki.lefttosolve.com) for reusable lemmas, definitions, and proof patterns.",
+        "inputSchema": {
+            "type": "object",
+            "required": ["query"],
+            "properties": {
+                "query": {"type": "string", "description": "Search query over Lean 4 declaration names, signatures, and docs."},
+                "limit": {"type": "integer", "default": 10, "description": "Max hits to return (1-30, default 10)."},
+            },
+        },
+    },
+    {
+        "name": "lts_wiki_decl",
+        "description": "Fetch compact Lean 4 declaration metadata (signature, doc, file, problemId, URL) from wiki.lefttosolve.com by numeric decl_id.",
+        "inputSchema": {
+            "type": "object",
+            "required": ["decl_id"],
+            "properties": {
+                "decl_id": {"type": "integer", "description": "Numeric Lean declaration ID (> 0)."},
+            },
+        },
+    },
+    {
+        "name": "lts_wiki_frontier",
+        "description": "List high-leverage frontier problems and ready reduction leaves from wiki.lefttosolve.com to pick Teamwork Mode targets.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "limit": {"type": "integer", "default": 10, "description": "Max frontier items to return (1-25, default 10)."},
+            },
+        },
+    },
+    {
+        "name": "lts_wiki_unlocks",
+        "description": "List next or ready reduction unlocks (and optional /api/reuse lemma candidates) from wiki.lefttosolve.com.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "state": {"type": "string", "enum": ["next", "ready", ""], "default": "next", "description": "Unlock state filter: 'next', 'ready', or '' for all."},
+                "limit": {"type": "integer", "default": 10, "description": "Max unlock items to return (1-25, default 10)."},
+                "include_reuse": {"type": "boolean", "default": False, "description": "Also fetch /api/reuse candidates (best-effort)."},
+            },
+        },
+    },
 ]
 
 
@@ -234,6 +281,39 @@ def _opt_int(args: dict[str, Any], key: str, default: int) -> int:
     return val
 
 
+def _require_int(args: dict[str, Any], key: str) -> int:
+    if key not in args or args[key] is None:
+        raise ValueError(f"missing required argument: {key}")
+    val = args[key]
+    if isinstance(val, bool):
+        raise ValueError(f"argument {key} must be an integer")
+    if isinstance(val, int):
+        return val
+    try:
+        return int(val)
+    except (TypeError, ValueError) as exc:
+        raise ValueError(f"argument {key} must be an integer") from exc
+
+
+def _truncate_text(val: Any, max_len: int) -> str:
+    s = "" if val is None else str(val)
+    if len(s) <= max_len:
+        return s
+    return s[: max(0, max_len - 3)] + "..."
+
+
+def _wiki_get_json(url: str, timeout: float = 10.0) -> tuple[Any, str | None]:
+    try:
+        return http_get_json(url, timeout=timeout), None
+    except urllib.error.HTTPError as e:
+        try:
+            return None, str(e)
+        finally:
+            e.close()
+    except (urllib.error.URLError, ValueError, OSError) as e:
+        return None, str(e)
+
+
 def handle_tool(
     name: str,
     args: dict[str, Any],
@@ -241,8 +321,10 @@ def handle_tool(
     team_dir: Path = DEFAULT_TEAM_DIR,
     site: str = DEFAULT_SITE,
     repo: str = DEFAULT_REPO,
+    wiki: str = DEFAULT_WIKI,
 ) -> dict[str, Any]:
     site = site.rstrip("/")
+    wiki = wiki.rstrip("/")
     if name == "lts_status":
         with closing(connect(db_path)) as conn:
             total = conn.execute("SELECT COUNT(*) FROM problems").fetchone()[0]
@@ -576,6 +658,162 @@ def handle_tool(
     if name == "lts_team_export_plan":
         return export_lts_board(_require_str(args, "problem_id"), team_dir=team_dir)
 
+    if name == "lts_wiki_search":
+        query = _require_str(args, "query")
+        limit = max(1, min(_opt_int(args, "limit", 10), 30))
+        q_enc = urllib.parse.quote(query, safe="")
+        data, err = _wiki_get_json(f"{wiki}/api/search?q={q_enc}&limit={limit}")
+        if err is not None:
+            return {"ok": False, "error": err}
+        if not isinstance(data, dict):
+            return {"ok": False, "error": "unexpected wiki search response"}
+        raw_items = data.get("hits") if data.get("hits") is not None else data.get("items")
+        if raw_items is None:
+            raw_items = []
+        if not isinstance(raw_items, list):
+            return {"ok": False, "error": "unexpected wiki search response"}
+        hits = []
+        for item in raw_items:
+            if not isinstance(item, dict):
+                continue
+            hits.append(
+                {
+                    "id": item.get("id"),
+                    "name": item.get("name"),
+                    "kind": item.get("kind"),
+                    "status": item.get("status"),
+                    "private": item.get("private"),
+                    "problemId": item.get("problemId"),
+                    "file": item.get("file"),
+                    "signature": _truncate_text(item.get("signature"), 300),
+                }
+            )
+        return {"ok": True, "query": query, "count": len(hits), "hits": hits}
+
+    if name == "lts_wiki_decl":
+        decl_id = _require_int(args, "decl_id")
+        if decl_id <= 0:
+            raise ValueError("argument decl_id must be > 0")
+        data, err = _wiki_get_json(f"{wiki}/api/decl/{decl_id}")
+        if err is not None:
+            return {"ok": False, "error": err}
+        if not isinstance(data, dict) or data.get("id") is None:
+            return {"ok": False, "error": "unexpected wiki decl response"}
+        decl = {
+            k: data.get(k)
+            for k in ("id", "name", "kind", "status", "private", "signature", "doc", "file", "problemId", "url")
+        }
+        return {"ok": True, "decl": decl}
+
+    if name == "lts_wiki_frontier":
+        limit = max(1, min(_opt_int(args, "limit", 10), 25))
+        data, err = _wiki_get_json(f"{wiki}/api/frontier?limit={limit}")
+        if err is not None:
+            return {"ok": False, "error": err}
+        if not isinstance(data, dict):
+            return {"ok": False, "error": "unexpected wiki frontier response"}
+        raw_items = data.get("items")
+        if raw_items is None:
+            raw_items = []
+        if not isinstance(raw_items, list):
+            return {"ok": False, "error": "unexpected wiki frontier response"}
+        items = []
+        for item in raw_items:
+            if not isinstance(item, dict):
+                continue
+            raw_leaves = item.get("leaves")
+            leaves = []
+            if isinstance(raw_leaves, list):
+                for leaf in raw_leaves:
+                    if not isinstance(leaf, dict):
+                        continue
+                    decl_ids = leaf.get("declIds")
+                    leaves.append(
+                        {
+                            "node": leaf.get("node"),
+                            "name": leaf.get("name"),
+                            "file": leaf.get("file"),
+                            "declIds": decl_ids if isinstance(decl_ids, list) else [],
+                            "statement": _truncate_text(leaf.get("statement"), 250),
+                        }
+                    )
+            items.append(
+                {
+                    "problemId": item.get("problemId"),
+                    "title": item.get("title"),
+                    "openNeeded": item.get("openNeeded"),
+                    "ready": item.get("ready"),
+                    "leaves": leaves,
+                }
+            )
+        return {"ok": True, "count": len(items), "items": items}
+
+    if name == "lts_wiki_unlocks":
+        raw_state = args.get("state")
+        if raw_state is None:
+            state = "next"
+        elif isinstance(raw_state, str):
+            state = raw_state.strip()
+        else:
+            raise ValueError("argument state must be a string")
+        if state not in ("next", "ready", ""):
+            raise ValueError(f"argument state must be 'next', 'ready', or '' (got {state!r})")
+        limit = max(1, min(_opt_int(args, "limit", 10), 25))
+        include_reuse = _opt_bool(args, "include_reuse", False)
+        qs = f"state={urllib.parse.quote(state, safe='')}&limit={limit}" if state else f"limit={limit}"
+        data, err = _wiki_get_json(f"{wiki}/api/unlocks?{qs}")
+        if err is not None:
+            return {"ok": False, "error": err}
+        if not isinstance(data, dict):
+            return {"ok": False, "error": "unexpected wiki unlocks response"}
+        raw_items = data.get("items")
+        if raw_items is None:
+            raw_items = []
+        if not isinstance(raw_items, list):
+            return {"ok": False, "error": "unexpected wiki unlocks response"}
+        items = []
+        for item in raw_items:
+            if not isinstance(item, dict):
+                continue
+            raw_red = item.get("reduction")
+            reduction_id = raw_red.get("id") if isinstance(raw_red, dict) else raw_red
+            raw_proof = item.get("proof")
+            proof_url = raw_proof.get("url") if isinstance(raw_proof, dict) else None
+            items.append(
+                {
+                    "problemId": item.get("problemId"),
+                    "title": item.get("title"),
+                    "node": item.get("node"),
+                    "nodeDeclId": item.get("nodeDeclId"),
+                    "reduction": reduction_id,
+                    "proof": proof_url,
+                    "nodeStatement": _truncate_text(item.get("nodeStatement"), 250),
+                }
+            )
+        out: dict[str, Any] = {"ok": True, "state": state, "count": len(items), "items": items}
+        if include_reuse:
+            reuse_data, reuse_err = _wiki_get_json(f"{wiki}/api/reuse?limit={limit}")
+            reuse_candidates = []
+            if isinstance(reuse_data, dict) and isinstance(reuse_data.get("candidates"), list):
+                for cand in reuse_data["candidates"]:
+                    if not isinstance(cand, dict):
+                        continue
+                    reuse_candidates.append(
+                        {
+                            "problemId": cand.get("problemId"),
+                            "openId": cand.get("openId"),
+                            "openName": cand.get("openName"),
+                            "openFile": cand.get("openFile"),
+                            "solvedId": cand.get("solvedId"),
+                            "solvedName": cand.get("solvedName"),
+                            "proofFile": cand.get("proofFile"),
+                        }
+                    )
+            out["reuse_candidates"] = reuse_candidates
+            if reuse_err is not None:
+                out["reuse_error"] = reuse_err
+        return out
+
     raise ValueError(f"unknown tool: {name}")
 
 
@@ -589,6 +827,7 @@ def dispatch_rpc(
     team_dir: Path = DEFAULT_TEAM_DIR,
     site: str = DEFAULT_SITE,
     repo: str = DEFAULT_REPO,
+    wiki: str = DEFAULT_WIKI,
 ) -> dict[str, Any] | None:
     if not isinstance(msg, dict):
         return _rpc_error(None, -32600, "Invalid Request: expected JSON object")
@@ -642,6 +881,7 @@ def dispatch_rpc(
                 team_dir=team_dir,
                 site=site,
                 repo=repo,
+                wiki=wiki,
             )
             return {
                 "jsonrpc": "2.0",
@@ -663,6 +903,7 @@ def process_line(
     team_dir: Path = DEFAULT_TEAM_DIR,
     site: str = DEFAULT_SITE,
     repo: str = DEFAULT_REPO,
+    wiki: str = DEFAULT_WIKI,
 ) -> dict[str, Any] | None:
     stripped = line.strip()
     if not stripped:
@@ -671,7 +912,7 @@ def process_line(
         msg = json.loads(stripped)
     except ValueError:
         return _rpc_error(None, -32700, "Parse error")
-    return dispatch_rpc(msg, db_path=db_path, team_dir=team_dir, site=site, repo=repo)
+    return dispatch_rpc(msg, db_path=db_path, team_dir=team_dir, site=site, repo=repo, wiki=wiki)
 
 
 def main() -> int:

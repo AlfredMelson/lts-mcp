@@ -814,6 +814,7 @@ def export_lts_board(problem_id: str, team_dir: Path = DEFAULT_TEAM_DIR) -> dict
     head_strat = plan["strategies"][-1]["text"] if plan.get("strategies") else f"Multi-head plan for {problem_id}"
     plan_lines = [f"PLAN: {head_strat}"]
     done_blocks: list[str] = []
+    done_cmds: list[str] = []
     lean_parts: list[str] = [f"-- Multi-head assembly for {problem_id}"]
 
     for item in plan["lemmas"]:
@@ -821,6 +822,7 @@ def export_lts_board(problem_id: str, team_dir: Path = DEFAULT_TEAM_DIR) -> dict
         plan_lines.append(f"- lemma {item['name']} {item['statement']}{suffix}")
         if item["status"] == "proved" and item.get("lean_code"):
             done_blocks.append(f"DONE: board #{item['index']} {item['name']}\n{item['lean_code']}")
+            done_cmds.append(f"tools/oma.sh done {problem_id} {item['index']} -")
             lean_parts.append(f"-- uses board #{item['index']} {item['name']} · by @{item['proved_by']}\n{item['lean_code']}")
 
     proved = sum(1 for x in plan["lemmas"] if x["status"] == "proved")
@@ -831,6 +833,13 @@ def export_lts_board(problem_id: str, team_dir: Path = DEFAULT_TEAM_DIR) -> dict
         "lts_plan_post": "\n".join(plan_lines),
         "lts_done_posts": done_blocks,
         "assembled_lean": "\n\n".join(lean_parts) + "\n",
+        "oma_commands": {
+            "taken": f"tools/oma.sh taken {problem_id}",
+            "plan": f"tools/oma.sh plan {problem_id} -",
+            "done": done_cmds,
+            "bundle_check": f"tools/oma.sh bundle {problem_id} --check",
+            "send_batch": "OMA_SUBMIT=shadow tools/oma.sh send",
+        },
     }
 
 

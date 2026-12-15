@@ -5,7 +5,8 @@ Local-first **SQLite + FTS5 research indexer**, **zero-dependency stdio MCP serv
 ## Why
 - **Zero Git clone / zero `gitmon` load:** Syncs public problem metadata + review flags (`flagged`, `known`, `confirmed`) into a fast local SQLite + FTS5 database (`~/.cache/lts-mcp/corpus.sqlite`) instead of cloning 3.87 GB of Git history.
 - **Stop wasting compute on duplicates:** Agents call `lts_problem_state` before proving so they skip already-solved, flagged, known, or claimed problems.
-- **Multi-Head Teamwork Mode (LTS Team Board compatible):** Lets multiple humans and AI agents decompose hard theorems into formal Lean 4 subgoal lemmas, claim time-leased lemmas without colliding, share dead-ends/counterexamples, pre-lint snippets against LTS safety rules, and export directly to Left to Solve's `PLAN:` / `DONE:` format with `-- uses board #<n> <lemma> · by @<handle>` credit comments.
+- **Multi-Head Teamwork Mode (LTS Team Board compatible):** Lets multiple humans and AI agents decompose hard theorems into formal Lean 4 subgoal lemmas, claim time-leased lemmas without colliding, share dead-ends/counterexamples, pre-lint snippets against LTS safety rules, and export directly to Left to Solve's `PLAN:` / `DONE:` format with `-- uses board #<n> <lemma> · by @<handle>` credit comments and `tools/oma.sh` handoff commands.
+- **2.47M-Declaration Knowledge Graph (`wiki.lefttosolve.com`):** Search proved/open Lean 4 declarations (`lts_wiki_search`, `lts_wiki_decl`) for reusable lemmas and inspect `lts_wiki_frontier` / `lts_wiki_unlocks` to pick high-leverage Teamwork Mode targets.
 
 ## Quickstart
 ```bash
@@ -44,7 +45,11 @@ Point `LTS_TEAM_DIR` to a shared folder (or lightweight Git repo) so multiple te
 | `lts_team_status` | Inspect open/claimed/proved lemmas + dead-ends/counterexamples |
 | `lts_team_claim_lemma` | Claim a time-leased lemma so heads don't collide |
 | `lts_team_post_result` | Post a pre-linted Lean `lemma` proof or a `dead_end` note |
-| `lts_team_export_plan` | Export LTS Team Board `PLAN:` / `DONE:` posts + credited Lean assembly |
+| `lts_team_export_plan` | Export LTS Team Board `PLAN:` / `DONE:` posts, credited Lean assembly, and `tools/oma.sh` handoff commands |
+| `lts_wiki_search` | Search 2.47M Lean 4 declarations on `wiki.lefttosolve.com` for reusable lemmas and signatures |
+| `lts_wiki_decl` | Fetch full declaration metadata (signature, doc, file, URL) by numeric `decl_id` |
+| `lts_wiki_frontier` | List high-leverage frontier problems and ready reduction leaves for Teamwork Mode |
+| `lts_wiki_unlocks` | List `next` / `ready` reduction unlocks (and optional `/api/reuse` lemma candidates) |
 
 ## Agent Skill
 Copy `skills/lefttosolve/SKILL.md` into your agent's skills directory.
