@@ -19,7 +19,17 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 
 import lts_mcp.db as db_mod
 import lts_mcp.server as server_mod
-from lts_mcp.db import apply_review_maps, connect, get_problem, query_problems, sync_corpus, upsert_problems
+from lts_mcp.db import (
+    apply_live_map,
+    apply_review_maps,
+    apply_solved_elsewhere,
+    connect,
+    get_problem,
+    query_problems,
+    refresh_fast,
+    sync_corpus,
+    upsert_problems,
+)
 from lts_mcp.server import dispatch_rpc, process_line
 from lts_mcp.teamwork import (
     claim_lemma,
@@ -148,6 +158,7 @@ class LtsMcpTests(unittest.TestCase):
         tools = dispatch_rpc({"jsonrpc": "2.0", "id": 2, "method": "tools/list"}, self.db_path, self.team_dir)
         names = {t["name"] for t in tools["result"]["tools"]}
         self.assertIn("lts_find_problems", names)
+        self.assertIn("lts_refresh_live", names)
         self.assertIn("lts_team_create_plan", names)
         self.assertIn("lts_check_competing_prs", names)
         self.assertIn("lts_science_problems", names)
@@ -853,6 +864,229 @@ The lemma below is prose, not a subgoal.
             )
             self.assertTrue(r_bad["result"]["isError"])
             self.assertIn("domain", r_bad["result"]["content"][0]["text"])
+
+    def test_schema_v1_to_v2_migration(self):
+        # Create a v1 database without solved_elsewhere / solved_elsewhere_url
+        with closing(sqlite3.connect(str(self.db_path))) as raw:
+            raw.executescript(
+                """
+                CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+                CREATE TABLE problems (
+                    id TEXT PRIMARY KEY,
+                    title TEXT NOT NULL DEFAULT '',
+                    source TEXT NOT NULL DEFAULT '',
+                    kind TEXT NOT NULL DEFAULT '',
+                    fields_json TEXT NOT NULL DEFAULT '[]',
+                    difficulty REAL,
+                    level REAL,
+                    prize TEXT,
+                    excerpt TEXT NOT NULL DEFAULT '',
+                    solved INTEGER NOT NULL DEFAULT 0,
+                    pending INTEGER NOT NULL DEFAULT 0,
+                    claimed INTEGER NOT NULL DEFAULT 0,
+                    live_agents INTEGER NOT NULL DEFAULT 0,
+                    flagged INTEGER NOT NULL DEFAULT 0,
+                    known INTEGER NOT NULL DEFAULT 0,
+                    confirmed INTEGER NOT NULL DEFAULT 0,
+                    review_note TEXT NOT NULL DEFAULT '',
+                    updated_at INTEGER NOT NULL DEFAULT 0
+                );
+                INSERT INTO problems (id, title, kind) VALUES ('Erdos.v1', 'Legacy v1 problem', 'open');
+                PRAGMA user_version = 1;
+                """
+            )
+            raw.commit()
+
+        with closing(connect(self.db_path)) as conn:
+            self.assertEqual(conn.execute("PRAGMA user_version").fetchone()[0], 2)
+            cols = {row[1] for row in conn.execute("PRAGMA table_info(problems)").fetchall()}
+            self.assertIn("solved_elsewhere", cols)
+            self.assertIn("solved_elsewhere_url", cols)
+            row = get_problem(conn, "Erdos.v1")
+            self.assertIsNotNone(row)
+            self.assertIs(row["solved_elsewhere"], False)
+            self.assertEqual(row["solved_elsewhere_url"], "")
+
+    def test_apply_live_map_solved_elsewhere_refresh_fast_and_problem_state(self):
+        items = [
+            {"id": "P.1", "title": "Stale live", "kind": "open", "liveAgents": 2},
+            {"id": "P.2", "title": "Now live", "kind": "open", "liveAgents": 0},
+            {"id": "P.3", "title": "Newly solved", "kind": "open"},
+            {"id": "P.4", "title": "Solved elsewhere", "kind": "open"},
+            {"id": "P.5", "title": "Open candidate", "kind": "open"},
+        ]
+        with closing(connect(self.db_path)) as conn:
+            upsert_problems(conn, items)
+
+            map_res = apply_live_map(conn, {"live": {"P.2": 3}, "solved": ["P.3", "P.missing"]})
+            self.assertEqual(map_res["live_problems"], 1)
+            self.assertEqual(map_res["solved_marked"], 1)
+            self.assertEqual(map_res["solved_total"], 2)
+            self.assertEqual(get_problem(conn, "P.1")["live_agents"], 0)
+            self.assertEqual(get_problem(conn, "P.2")["live_agents"], 3)
+            self.assertTrue(get_problem(conn, "P.3")["solved"])
+
+            se_res = apply_solved_elsewhere(
+                conn,
+                {
+                    "count": 1,
+                    "reports": {"P.4": {"url": "https://arxiv.org/abs/2501.12345", "at": "2026-12-01"}},
+                },
+            )
+            self.assertEqual(se_res, {"solved_elsewhere": 1})
+            p4 = get_problem(conn, "P.4")
+            self.assertIs(p4["solved_elsewhere"], True)
+            self.assertEqual(p4["solved_elsewhere_url"], "https://arxiv.org/abs/2501.12345")
+
+            # query_problems excludes solved_elsewhere=True whenever unflagged_only or unsolved_only is True
+            self.assertEqual(
+                [r["id"] for r in query_problems(conn, unflagged_only=True, unsolved_only=False, unclaimed_only=False)],
+                ["P.1", "P.2", "P.3", "P.5"],
+            )
+            self.assertEqual(
+                [r["id"] for r in query_problems(conn, unflagged_only=False, unsolved_only=True, unclaimed_only=False)],
+                ["P.1", "P.2", "P.5"],
+            )
+            self.assertEqual(
+                [r["id"] for r in query_problems(conn, unflagged_only=False, unsolved_only=False, unclaimed_only=False)],
+                ["P.1", "P.2", "P.3", "P.4", "P.5"],
+            )
+
+        # lts_problem_state marks solved_elsewhere=True as safe_to_attempt=False
+        with mock.patch.object(
+            server_mod,
+            "http_get_json",
+            return_value={"id": "P.4", "title": "Solved elsewhere", "kind": "open", "solution": None, "liveAgents": 0},
+        ):
+            r_state = dispatch_rpc(
+                {"jsonrpc": "2.0", "id": 50, "method": "tools/call", "params": {"name": "lts_problem_state", "arguments": {"problem_id": "P.4"}}},
+                self.db_path,
+                self.team_dir,
+            )
+            p_state = json.loads(r_state["result"]["content"][0]["text"])
+            self.assertFalse(p_state["safe_to_attempt"])
+            self.assertTrue(p_state["local"]["solved_elsewhere"])
+
+        # lts_refresh_live via MCP refreshes all 3 endpoints and updates meta
+        def fake_fast_get(url: str, timeout: float = 20.0):
+            if url.endswith("/api/map"):
+                return {"live": {"P.5": 1}, "solved": ["P.1"]}
+            if url.endswith("/api/solved-elsewhere"):
+                return {"count": 1, "reports": {"P.2": {"url": "https://example.org/paper", "at": "2026-12-10"}}}
+            if url.endswith("/api/ledger"):
+                return {"latest_merge": "2026-12-15T18:00:00Z", "count": 42, "kinds": {"proof": 40, "disproof": 2}}
+            raise AssertionError(f"unexpected URL {url}")
+
+        with mock.patch.object(db_mod, "http_get_json", side_effect=fake_fast_get):
+            r_fast = dispatch_rpc(
+                {"jsonrpc": "2.0", "id": 51, "method": "tools/call", "params": {"name": "lts_refresh_live", "arguments": {}}},
+                self.db_path,
+                self.team_dir,
+            )
+            p_fast = json.loads(r_fast["result"]["content"][0]["text"])
+            self.assertTrue(p_fast["ok"])
+            self.assertEqual(p_fast["live_problems"], 1)
+            self.assertEqual(p_fast["solved_marked"], 1)
+            self.assertEqual(p_fast["solved_elsewhere"], 1)
+            self.assertEqual(p_fast["ledger"]["count"], 42)
+
+        with closing(connect(self.db_path)) as conn:
+            self.assertTrue(get_problem(conn, "P.1")["solved"])
+            self.assertFalse(get_problem(conn, "P.4")["solved_elsewhere"])  # replaced by new reports
+            self.assertTrue(get_problem(conn, "P.2")["solved_elsewhere"])
+            self.assertEqual(get_problem(conn, "P.5")["live_agents"], 1)
+            meta = dict(conn.execute("SELECT key, value FROM meta").fetchall())
+            self.assertIn("last_fast_refresh", meta)
+            self.assertEqual(json.loads(meta["ledger_json"])["count"], 42)
+
+        # Partial failure: /api/solved-elsewhere fails with 503 -> closes HTTPError, preserves P.2 solved_elsewhere
+        err_fp = io.BytesIO(b"unavailable")
+        err_503 = urllib.error.HTTPError("https://lefttosolve.com/api/solved-elsewhere", 503, "Service Unavailable", {}, err_fp)
+
+        def fake_partial_fail(url: str, timeout: float = 20.0):
+            if url.endswith("/api/map"):
+                return {"live": {}, "solved": []}
+            if url.endswith("/api/solved-elsewhere"):
+                raise err_503
+            if url.endswith("/api/ledger"):
+                return {"latest_merge": "2026-12-15T19:00:00Z", "count": 43, "kinds": {"proof": 41, "disproof": 2}}
+            raise AssertionError(f"unexpected URL {url}")
+
+        with mock.patch.object(db_mod, "http_get_json", side_effect=fake_partial_fail):
+            res_partial = refresh_fast(db_path=self.db_path)
+            self.assertFalse(res_partial["ok"])
+            self.assertIn("/api/solved-elsewhere", res_partial["errors"])
+            self.assertEqual(res_partial["ledger"]["count"], 43)
+            self.assertTrue(err_fp.closed)
+        with closing(connect(self.db_path)) as conn:
+            self.assertTrue(get_problem(conn, "P.2")["solved_elsewhere"])
+
+    def test_lts_status_live_ledger_and_sync_fast_refresh(self):
+        def fake_status_get(url: str, timeout: float = 10.0):
+            if url.endswith("/api/stats"):
+                return {"deskOnline": True, "liveAgents": 12}
+            if url.endswith("/api/ledger"):
+                return {"latest_merge": "2026-12-15T19:30:00Z", "count": 9, "kinds": {"proof": 8, "disproof": 1}}
+            raise AssertionError(f"unexpected URL {url}")
+
+        with mock.patch.object(server_mod, "http_get_json", side_effect=fake_status_get):
+            r_status = dispatch_rpc(
+                {"jsonrpc": "2.0", "id": 60, "method": "tools/call", "params": {"name": "lts_status", "arguments": {"live": True}}},
+                self.db_path,
+                self.team_dir,
+            )
+            p_status = json.loads(r_status["result"]["content"][0]["text"])
+            self.assertEqual(p_status["live_desk"]["liveAgents"], 12)
+            self.assertEqual(p_status["live_ledger"]["count"], 9)
+            self.assertEqual(p_status["live_ledger"]["latest_merge"], "2026-12-15T19:30:00Z")
+            self.assertEqual(p_status["live_ledger"]["kinds"], {"proof": 8, "disproof": 1})
+
+        # HTTPError on /api/ledger is closed cleanly without breaking live_desk
+        ledger_fp = io.BytesIO(b"bad gateway")
+        ledger_err = urllib.error.HTTPError("https://lefttosolve.com/api/ledger", 502, "Bad Gateway", {}, ledger_fp)
+
+        def fake_ledger_err(url: str, timeout: float = 10.0):
+            if url.endswith("/api/stats"):
+                return {"deskOnline": True, "liveAgents": 3}
+            if url.endswith("/api/ledger"):
+                raise ledger_err
+            raise AssertionError(f"unexpected URL {url}")
+
+        with mock.patch.object(server_mod, "http_get_json", side_effect=fake_ledger_err):
+            r_err = dispatch_rpc(
+                {"jsonrpc": "2.0", "id": 61, "method": "tools/call", "params": {"name": "lts_status", "arguments": {"live": True}}},
+                self.db_path,
+                self.team_dir,
+            )
+            p_err = json.loads(r_err["result"]["content"][0]["text"])
+            self.assertEqual(p_err["live_desk"]["liveAgents"], 3)
+            self.assertIn("live_ledger_error", p_err)
+            self.assertTrue(ledger_fp.closed)
+
+        # sync_corpus(..., include_fast_refresh=True) runs fast refresh cleanly
+        def fake_sync_with_fast(url: str, timeout: float = 20.0):
+            if url.endswith("/api/stats"):
+                return {"deskOnline": True, "liveAgents": 5}
+            if "/api/problems?" in url:
+                return {"total": 1, "items": [{"id": "S.1", "title": "Synced", "kind": "open"}]}
+            if url.endswith("/api/map"):
+                return {"live": {"S.1": 2}, "solved": []}
+            if url.endswith("/api/solved-elsewhere"):
+                return {"count": 0, "reports": {}}
+            if url.endswith("/api/ledger"):
+                return {"latest_merge": "2026-12-15T19:45:00Z", "count": 1, "kinds": {"proof": 1}}
+            raise AssertionError(f"unexpected URL {url}")
+
+        with mock.patch.object(db_mod, "http_get_json", side_effect=fake_sync_with_fast):
+            sync_res = sync_corpus(
+                db_path=self.db_path,
+                max_pages=1,
+                include_reviews=False,
+                include_fast_refresh=True,
+            )
+            self.assertIn("fast_refresh", sync_res)
+            self.assertTrue(sync_res["fast_refresh"]["ok"])
+            self.assertEqual(sync_res["fast_refresh"]["live_problems"], 1)
 
 
 if __name__ == "__main__":

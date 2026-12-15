@@ -26,7 +26,7 @@ DEFAULT_SITE = os.environ.get("LTS_SITE", "https://lefttosolve.com").rstrip("/")
 DEFAULT_REPO = os.environ.get("LTS_REPO", "lefttosolve2/open-math-agents")
 DEFAULT_DB = Path(os.environ.get("LTS_DB", Path.home() / ".cache" / "lts-mcp" / "corpus.sqlite"))
 USER_AGENT = "lts-mcp/0.1.0 (+https://github.com/hawktalktech/lts-mcp)"
-SCHEMA_VERSION = 1
+SCHEMA_VERSION = 2
 
 
 def http_get_json_conditional(
@@ -100,6 +100,8 @@ def init_schema(conn: sqlite3.Connection) -> None:
             flagged INTEGER NOT NULL DEFAULT 0,
             known INTEGER NOT NULL DEFAULT 0,
             confirmed INTEGER NOT NULL DEFAULT 0,
+            solved_elsewhere INTEGER NOT NULL DEFAULT 0,
+            solved_elsewhere_url TEXT NOT NULL DEFAULT '',
             review_note TEXT NOT NULL DEFAULT '',
             updated_at INTEGER NOT NULL DEFAULT 0
         );
@@ -131,6 +133,11 @@ def init_schema(conn: sqlite3.Connection) -> None:
         END;
         """
     )
+    cols = {row[1] for row in conn.execute("PRAGMA table_info(problems)").fetchall()}
+    if "solved_elsewhere" not in cols:
+        conn.execute("ALTER TABLE problems ADD COLUMN solved_elsewhere INTEGER NOT NULL DEFAULT 0")
+    if "solved_elsewhere_url" not in cols:
+        conn.execute("ALTER TABLE problems ADD COLUMN solved_elsewhere_url TEXT NOT NULL DEFAULT ''")
     conn.execute(f"PRAGMA user_version = {SCHEMA_VERSION}")
     conn.commit()
 
@@ -271,6 +278,148 @@ def apply_review_maps(
     return {"flagged": len(flagged), "known": len(known), "confirmed": len(confirmed)}
 
 
+def apply_live_map(
+    conn: sqlite3.Connection,
+    map_doc: dict[str, Any] | None,
+    *,
+    commit: bool = True,
+) -> dict[str, int]:
+    """Apply `/api/map` (`{"live": {pid: count}, "solved": [pid, ...]}`) in a single transaction."""
+    if not isinstance(map_doc, dict):
+        return {"live_problems": 0, "solved_marked": 0, "solved_total": 0}
+    raw_live = map_doc.get("live")
+    live_rows: list[tuple[int, str]] = []
+    live_count = 0
+    if isinstance(raw_live, dict):
+        for pid, cnt in raw_live.items():
+            if not isinstance(pid, str) or not pid or isinstance(cnt, bool):
+                continue
+            try:
+                val = int(cnt)
+            except (TypeError, ValueError):
+                continue
+            live_count += 1
+            if val > 0:
+                live_rows.append((val, pid))
+
+    raw_solved = map_doc.get("solved")
+    solved_ids: list[str] = []
+    if isinstance(raw_solved, list):
+        solved_ids = [pid for pid in raw_solved if isinstance(pid, str) and pid]
+
+    conn.execute("UPDATE problems SET live_agents = 0 WHERE live_agents != 0")
+    if live_rows:
+        conn.executemany("UPDATE problems SET live_agents = ? WHERE id = ?", live_rows)
+    solved_marked = 0
+    if solved_ids:
+        cur = conn.executemany(
+            "UPDATE problems SET solved = 1 WHERE id = ? AND solved != 1",
+            [(pid,) for pid in solved_ids],
+        )
+        solved_marked = max(0, int(cur.rowcount))
+    if commit:
+        conn.commit()
+    return {"live_problems": live_count, "solved_marked": solved_marked, "solved_total": len(solved_ids)}
+
+
+def apply_solved_elsewhere(
+    conn: sqlite3.Connection,
+    doc: dict[str, Any] | None,
+    *,
+    commit: bool = True,
+) -> dict[str, int]:
+    """Apply `/api/solved-elsewhere` (`{"reports": {pid: {"url": ..., "at": ...}}}`) in one transaction."""
+    if not isinstance(doc, dict):
+        return {"solved_elsewhere": 0}
+    raw_reports = doc.get("reports")
+    rows: list[tuple[str, str]] = []
+    if isinstance(raw_reports, dict):
+        for pid, val in raw_reports.items():
+            if not isinstance(pid, str) or not pid:
+                continue
+            if isinstance(val, dict):
+                url = str(val.get("url") or "")
+            elif isinstance(val, str):
+                url = val
+            else:
+                url = ""
+            rows.append((url, pid))
+
+    conn.execute(
+        "UPDATE problems SET solved_elsewhere = 0, solved_elsewhere_url = '' "
+        "WHERE solved_elsewhere != 0 OR solved_elsewhere_url != ''"
+    )
+    if rows:
+        conn.executemany(
+            "UPDATE problems SET solved_elsewhere = 1, solved_elsewhere_url = ? WHERE id = ?",
+            rows,
+        )
+    if commit:
+        conn.commit()
+    return {"solved_elsewhere": len(rows)}
+
+
+def refresh_fast(
+    db_path: Path = DEFAULT_DB,
+    site: str = DEFAULT_SITE,
+) -> dict[str, Any]:
+    """Refresh live agent counts, solved IDs, solved-elsewhere reports, and ledger via 3 fast GETs."""
+    site = site.rstrip("/")
+    now = int(time.time())
+    errors: dict[str, str] = {}
+    map_stats: dict[str, int] | None = None
+    se_stats: dict[str, int] | None = None
+    ledger_summary: dict[str, Any] | None = None
+
+    def _fetch_dict(endpoint: str) -> dict[str, Any] | None:
+        try:
+            doc = http_get_json(f"{site}{endpoint}")
+            if not isinstance(doc, dict):
+                raise ValueError(f"invalid JSON object from {endpoint}")
+            return doc
+        except (urllib.error.URLError, ValueError, OSError) as exc:
+            if isinstance(exc, urllib.error.HTTPError):
+                exc.close()
+            errors[endpoint] = str(exc)
+            return None
+
+    map_doc = _fetch_dict("/api/map")
+    se_doc = _fetch_dict("/api/solved-elsewhere")
+    ledger_doc = _fetch_dict("/api/ledger")
+
+    with closing(connect(db_path)) as conn:
+        if map_doc is not None:
+            map_stats = apply_live_map(conn, map_doc, commit=True)
+        if se_doc is not None:
+            se_stats = apply_solved_elsewhere(conn, se_doc, commit=True)
+        meta_rows = [("last_fast_refresh", str(now))]
+        if ledger_doc is not None:
+            meta_rows.append(("ledger_json", json.dumps(ledger_doc, ensure_ascii=False)))
+            ledger_summary = {
+                k: ledger_doc[k]
+                for k in ("latest_merge", "latestMerge", "count", "kinds")
+                if k in ledger_doc
+            }
+            if not ledger_summary:
+                ledger_summary = {"keys": list(ledger_doc.keys())[:10]}
+        conn.executemany("INSERT OR REPLACE INTO meta(key, value) VALUES (?, ?)", meta_rows)
+        conn.commit()
+
+    out: dict[str, Any] = {
+        "ok": not errors,
+        "db_path": str(db_path),
+        "refreshed_at": now,
+        "live_problems": map_stats["live_problems"] if map_stats is not None else None,
+        "solved_marked": map_stats["solved_marked"] if map_stats is not None else None,
+        "solved_total": map_stats["solved_total"] if map_stats is not None else None,
+        "solved_elsewhere": se_stats["solved_elsewhere"] if se_stats is not None else None,
+        "ledger": ledger_summary,
+    }
+    if errors:
+        out["errors"] = errors
+    return out
+
+
 def sync_corpus(
     db_path: Path = DEFAULT_DB,
     site: str = DEFAULT_SITE,
@@ -281,6 +430,7 @@ def sync_corpus(
     kind: str = "open",
     offset: int = 0,
     workers: int = 4,
+    include_fast_refresh: bool = False,
 ) -> dict[str, Any]:
     """Incrementally sync public problem metadata + ETag-cached review flags into local SQLite."""
     site = site.rstrip("/")
@@ -440,6 +590,8 @@ def sync_corpus(
     }
     if review_errors:
         out["review_errors"] = review_errors
+    if include_fast_refresh:
+        out["fast_refresh"] = refresh_fast(db_path=db_path, site=site)
     return out
 
 
@@ -482,6 +634,8 @@ def query_problems(
         where.append("p.solved = 0 AND p.pending = 0")
     if unflagged_only:
         where.append("(p.flagged = 0 OR p.confirmed = 1) AND p.known = 0")
+    if unsolved_only or unflagged_only:
+        where.append("p.solved_elsewhere = 0")
     if unclaimed_only:
         where.append("p.claimed = 0 AND p.live_agents = 0")
     if max_difficulty is not None:
@@ -552,7 +706,7 @@ def row_to_dict(row: sqlite3.Row) -> dict[str, Any]:
         d["fields"] = json.loads(d.pop("fields_json", "[]"))
     except ValueError:
         d["fields"] = []
-    for flag in ("solved", "pending", "claimed", "flagged", "known", "confirmed"):
+    for flag in ("solved", "pending", "claimed", "flagged", "known", "confirmed", "solved_elsewhere"):
         d[flag] = bool(d.get(flag))
     return d
 
@@ -566,6 +720,7 @@ def cli_main(argv: list[str] | None = None) -> int:
     ap.add_argument("--offset", type=int, default=0, help="Starting offset into /api/problems")
     ap.add_argument("--workers", type=int, default=4, help="Concurrent page fetchers (1-6, default 4)")
     ap.add_argument("--no-reviews", action="store_true")
+    ap.add_argument("--fast-refresh", action="store_true", help="Also run fast 3-GET refresh (/api/map, /api/solved-elsewhere, /api/ledger)")
     a = ap.parse_args(argv)
     res = sync_corpus(
         db_path=a.db,
@@ -575,6 +730,7 @@ def cli_main(argv: list[str] | None = None) -> int:
         kind=a.kind,
         offset=a.offset,
         workers=a.workers,
+        include_fast_refresh=a.fast_refresh,
     )
     print(json.dumps(res, indent=2))
     return 0

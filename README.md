@@ -32,8 +32,9 @@ Point `LTS_TEAM_DIR` to a shared folder (or lightweight Git repo) so multiple te
 ## MCP Tools
 | Tool | Purpose |
 |---|---|
-| `lts_status` | Local SQLite stats + live `lefttosolve.com/api/stats` |
+| `lts_status` | Local SQLite stats + live `lefttosolve.com/api/stats` & `/api/ledger` |
 | `lts_sync` | Incremental sync of public problem metadata + review flags |
+| `lts_refresh_live` | ~1-second full refresh of solved IDs, live agents (`/api/map`), solved-elsewhere reports (`/api/solved-elsewhere`), and merger ledger (`/api/ledger`) |
 | `lts_find_problems` | Millisecond SQL/FTS5 search (defaults to open, unflagged, unclaimed, unsolved) |
 | `lts_problem_state` | Ground-truth local + live state + `source_ref` / `solved_elsewhere_cmd` + active team plan summary |
 | `lts_check_competing_prs` | STEP 0 preflight: query GitHub Search Issues API for open PRs referencing `problem_id` |

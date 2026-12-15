@@ -12,7 +12,17 @@ from pathlib import Path
 from typing import Any
 
 from . import __version__
-from .db import DEFAULT_DB, DEFAULT_REPO, DEFAULT_SITE, connect, get_problem, http_get_json, query_problems, sync_corpus
+from .db import (
+    DEFAULT_DB,
+    DEFAULT_REPO,
+    DEFAULT_SITE,
+    connect,
+    get_problem,
+    http_get_json,
+    query_problems,
+    refresh_fast,
+    sync_corpus,
+)
 from .teamwork import (
     DEFAULT_TEAM_DIR,
     claim_lemma,
@@ -42,8 +52,14 @@ TOOLS: list[dict[str, Any]] = [
                 "offset": {"type": "integer", "default": 0, "description": "Starting offset into /api/problems (higher offsets tend to be lower difficulty)."},
                 "workers": {"type": "integer", "default": 4, "description": "Concurrent page fetchers (1-6, default 4)."},
                 "include_reviews": {"type": "boolean", "default": True},
+                "include_fast_refresh": {"type": "boolean", "default": False, "description": "Also run 3-GET refresh (/api/map, /api/solved-elsewhere, /api/ledger)."},
             },
         },
+    },
+    {
+        "name": "lts_refresh_live",
+        "description": "Fast ~1-2s 3-GET refresh of all solved IDs (/api/map), live agent counts (/api/map), solved-elsewhere literature reports (/api/solved-elsewhere), and merger ledger (/api/ledger) without paginating /api/problems.",
+        "inputSchema": {"type": "object", "properties": {}},
     },
     {
         "name": "lts_find_problems",
@@ -234,6 +250,7 @@ def handle_tool(
             "db_path": str(db_path),
             "indexed_problems": total,
             "last_sync": int(meta["last_sync"]) if "last_sync" in meta else None,
+            "last_fast_refresh": int(meta["last_fast_refresh"]) if "last_fast_refresh" in meta else None,
             "team_dir": str(team_dir),
         }
         if _opt_bool(args, "live", True):
@@ -243,6 +260,12 @@ def handle_tool(
                 if isinstance(e, urllib.error.HTTPError):
                     e.close()
                 out["live_desk_error"] = str(e)
+            try:
+                out["live_ledger"] = http_get_json(f"{site}/api/ledger", timeout=10.0)
+            except (urllib.error.URLError, ValueError, OSError) as e:
+                if isinstance(e, urllib.error.HTTPError):
+                    e.close()
+                out["live_ledger_error"] = str(e)
         return out
 
     if name == "lts_sync":
@@ -257,7 +280,11 @@ def handle_tool(
             kind=kind,
             offset=_opt_int(args, "offset", 0),
             workers=_opt_int(args, "workers", 4),
+            include_fast_refresh=_opt_bool(args, "include_fast_refresh", False),
         )
+
+    if name == "lts_refresh_live":
+        return refresh_fast(db_path=db_path, site=site)
 
     if name == "lts_find_problems":
         kind_raw = args.get("kind")
@@ -315,7 +342,14 @@ def handle_tool(
         state = live_item or local
         # Note: GET /api/problems/<id> omits `pending` (present on the listing endpoint / local index).
         local_pending = bool(local and local.get("pending"))
-        local_blocked = bool(local and ((local.get("flagged") and not local.get("confirmed")) or local.get("known")))
+        local_blocked = bool(
+            local
+            and (
+                (local.get("flagged") and not local.get("confirmed"))
+                or local.get("known")
+                or local.get("solved_elsewhere")
+            )
+        )
         live_blocked = bool(live_item and ((live_item.get("flagged") and not live_item.get("confirmed")) or live_item.get("known")))
         state_blocked = bool(
             not state
