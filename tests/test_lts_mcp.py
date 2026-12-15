@@ -159,6 +159,24 @@ class LtsMcpTests(unittest.TestCase):
         names = {t["name"] for t in tools["result"]["tools"]}
         self.assertIn("lts_find_problems", names)
         self.assertIn("lts_refresh_live", names)
+
+        # Protocol version negotiation for newer MCP clients (2025-03-26 / 2025-06-18)
+        init_2025 = dispatch_rpc(
+            {"jsonrpc": "2.0", "id": 10, "method": "initialize", "params": {"protocolVersion": "2025-03-26"}},
+            self.db_path,
+            self.team_dir,
+        )
+        self.assertEqual(init_2025["result"]["protocolVersion"], "2025-03-26")
+
+        # Cold-start hint when local SQLite DB has 0 rows
+        empty_find = dispatch_rpc(
+            {"jsonrpc": "2.0", "id": 11, "method": "tools/call", "params": {"name": "lts_find_problems", "arguments": {}}},
+            self.db_path,
+            self.team_dir,
+        )
+        empty_payload = json.loads(empty_find["result"]["content"][0]["text"])
+        self.assertEqual(empty_payload["count"], 0)
+        self.assertIn("lts_sync", empty_payload.get("hint", ""))
         self.assertIn("lts_team_create_plan", names)
         self.assertIn("lts_check_competing_prs", names)
         self.assertIn("lts_science_problems", names)

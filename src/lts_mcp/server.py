@@ -35,6 +35,7 @@ from .teamwork import (
 )
 
 PROTOCOL_VERSION = "2024-11-05"
+SUPPORTED_PROTOCOL_VERSIONS = frozenset({"2024-11-05", "2025-03-26", "2025-06-18"})
 
 TOOLS: list[dict[str, Any]] = [
     {
@@ -303,7 +304,11 @@ def handle_tool(
                 min_difficulty=args.get("min_difficulty"),
                 limit=_opt_int(args, "limit", 20),
             )
-        return {"count": len(rows), "items": rows}
+            indexed_total = conn.execute("SELECT COUNT(*) FROM problems").fetchone()[0] if not rows else None
+        out: dict[str, Any] = {"count": len(rows), "items": rows}
+        if indexed_total == 0:
+            out["hint"] = "Local SQLite index is empty. Call lts_sync (e.g. max_pages=10) or lts_refresh_live first."
+        return out
 
     if name == "lts_problem_state":
         pid = _require_str(args, "problem_id")
@@ -609,11 +614,13 @@ def dispatch_rpc(
         return {"jsonrpc": "2.0", "id": req_id, "result": {}}
 
     if method == "initialize":
+        requested = params.get("protocolVersion")
+        negotiated = requested if isinstance(requested, str) and requested in SUPPORTED_PROTOCOL_VERSIONS else PROTOCOL_VERSION
         return {
             "jsonrpc": "2.0",
             "id": req_id,
             "result": {
-                "protocolVersion": PROTOCOL_VERSION,
+                "protocolVersion": negotiated,
                 "capabilities": {"tools": {}},
                 "serverInfo": {"name": "lts-mcp", "version": __version__},
             },

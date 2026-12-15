@@ -9,7 +9,10 @@ comments.
 
 from __future__ import annotations
 
-import fcntl
+try:
+    import fcntl
+except ImportError:  # pragma: no cover - Windows fallback
+    fcntl = None  # type: ignore[assignment]
 import json
 import os
 import re
@@ -548,11 +551,13 @@ def _plan_lock(problem_id: str, team_dir: Path = DEFAULT_TEAM_DIR, *, shared: bo
     lock_path = team_dir / f".{_slug(problem_id)}.lock"
     fd = os.open(str(lock_path), os.O_CREAT | os.O_RDWR, 0o666)
     try:
-        fcntl.flock(fd, fcntl.LOCK_SH if shared else fcntl.LOCK_EX)
+        if fcntl is not None:
+            fcntl.flock(fd, fcntl.LOCK_SH if shared else fcntl.LOCK_EX)
         yield
     finally:
         try:
-            fcntl.flock(fd, fcntl.LOCK_UN)
+            if fcntl is not None:
+                fcntl.flock(fd, fcntl.LOCK_UN)
         finally:
             os.close(fd)
 
