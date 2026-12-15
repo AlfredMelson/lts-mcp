@@ -41,6 +41,8 @@ from lts_mcp.teamwork import (
     load_plan,
     parse_plan_text,
     post_result,
+    record_ratchet,
+    render_markdown,
     save_plan,
 )
 
@@ -189,6 +191,7 @@ class LtsMcpTests(unittest.TestCase):
         self.assertEqual(empty_payload["count"], 0)
         self.assertIn("lts_sync", empty_payload.get("hint", ""))
         self.assertIn("lts_team_create_plan", names)
+        self.assertIn("lts_team_ratchet", names)
         self.assertIn("lts_check_competing_prs", names)
         self.assertIn("lts_science_problems", names)
         self.assertIn("lts_wiki_search", names)
@@ -1692,6 +1695,166 @@ The lemma below is prose, not a subgoal.
         )
         self.assertNotEqual(proc_bad.returncode, 0)
         self.assertIn("unknown role", proc_bad.stderr)
+
+    def test_autoresearch_proof_ratchet(self):
+        create_or_merge_plan(
+            "Erdos.Ratchet",
+            "ratchet search",
+            lemmas=[{"name": "aux_bound", "statement": "(n : ℕ) : n ≤ n + 1"}],
+            author="lead",
+            team_dir=self.team_dir,
+        )
+        claim = claim_lemma("Erdos.Ratchet", "aux_bound", "agent-1", lease_seconds=60, team_dir=self.team_dir)
+        self.assertTrue(claim["ok"])
+
+        # Another agent cannot ratchet while agent-1 holds active lease
+        blocked = record_ratchet(
+            "Erdos.Ratchet",
+            "aux_bound",
+            "agent-2",
+            "steal attempt",
+            sorry_count=1,
+            team_dir=self.team_dir,
+        )
+        self.assertFalse(blocked["ok"])
+        self.assertIn("claimed by agent-1", blocked["error"])
+
+        # 1. First attempt (sorry_count=3) -> keep
+        r1 = record_ratchet(
+            "Erdos.Ratchet",
+            "aux_bound",
+            "agent-1",
+            "split into three cases",
+            sorry_count=3,
+            prooflen_bytes=250,
+            team_dir=self.team_dir,
+        )
+        self.assertTrue(r1["ok"])
+        self.assertEqual(r1["decision"], "keep")
+        self.assertFalse(r1["promoted_to_proved"])
+        self.assertEqual(r1["attempts"], 1)
+        self.assertEqual(r1["best_ratchet"]["sorry_count"], 3)
+        self.assertEqual(r1["best_ratchet"]["prooflen_bytes"], 250)
+
+        # 2. Regression (sorry_count=4) -> discard, best_ratchet stays at 3
+        r2 = record_ratchet(
+            "Erdos.Ratchet",
+            "aux_bound",
+            "agent-1",
+            "bad induction hypothesis",
+            sorry_count=4,
+            prooflen_bytes=100,
+            team_dir=self.team_dir,
+        )
+        self.assertTrue(r2["ok"])
+        self.assertEqual(r2["decision"], "discard")
+        self.assertFalse(r2["promoted_to_proved"])
+        self.assertEqual(r2["attempts"], 2)
+        self.assertEqual(r2["best_ratchet"]["sorry_count"], 3)
+        self.assertEqual(r2["best_ratchet"]["prooflen_bytes"], 250)
+
+        # 3. Improvement (sorry_count=1, 200B) -> keep
+        r3 = record_ratchet(
+            "Erdos.Ratchet",
+            "aux_bound",
+            "agent-1",
+            "omega closes two branches",
+            sorry_count=1,
+            prooflen_bytes=200,
+            team_dir=self.team_dir,
+        )
+        self.assertTrue(r3["ok"])
+        self.assertEqual(r3["decision"], "keep")
+        self.assertFalse(r3["promoted_to_proved"])
+        self.assertEqual(r3["attempts"], 3)
+        self.assertEqual(r3["best_ratchet"]["sorry_count"], 1)
+        self.assertEqual(r3["best_ratchet"]["prooflen_bytes"], 200)
+
+        # 4. Equal sorry_count=1 but shorter (120B) -> keep
+        r4 = record_ratchet(
+            "Erdos.Ratchet",
+            "aux_bound",
+            "agent-1",
+            "golf branch with simp",
+            sorry_count=1,
+            prooflen_bytes=120,
+            team_dir=self.team_dir,
+        )
+        self.assertTrue(r4["ok"])
+        self.assertEqual(r4["decision"], "keep")
+        self.assertFalse(r4["promoted_to_proved"])
+        self.assertEqual(r4["attempts"], 4)
+        self.assertEqual(r4["best_ratchet"]["sorry_count"], 1)
+        self.assertEqual(r4["best_ratchet"]["prooflen_bytes"], 120)
+
+        # Markdown rendering shows compact ratchet suffix
+        md = render_markdown(load_plan("Erdos.Ratchet", self.team_dir))
+        self.assertIn("[ratchet: 1 sorry, 120B]", md)
+
+        # 5. sorry_count=0 with forbidden native_decide -> discard with lint_errors
+        r5 = record_ratchet(
+            "Erdos.Ratchet",
+            "aux_bound",
+            "agent-1",
+            "try native_decide shortcut",
+            sorry_count=0,
+            lean_code="lemma aux_bound (n : ℕ) : n ≤ n + 1 := by native_decide",
+            team_dir=self.team_dir,
+        )
+        self.assertTrue(r5["ok"])
+        self.assertEqual(r5["decision"], "discard")
+        self.assertFalse(r5["promoted_to_proved"])
+        self.assertIn("lint_errors", r5)
+        self.assertTrue(any("native_decide" in e for e in r5["lint_errors"]))
+        self.assertEqual(r5["best_ratchet"]["sorry_count"], 1)
+        self.assertEqual(r5["attempts"], 5)
+        plan_mid = load_plan("Erdos.Ratchet", self.team_dir)
+        self.assertNotEqual(plan_mid["lemmas"][0]["status"], "proved")
+        self.assertIn("lint_errors", plan_mid["lemmas"][0]["ratchet_log"][-1])
+
+        # 6. sorry_count=0 with clean Lean proof via MCP tool -> keep + promoted_to_proved=True + exported
+        clean_code = "lemma aux_bound (n : ℕ) : n ≤ n + 1 := Nat.le_succ n"
+        rpc = dispatch_rpc(
+            {
+                "jsonrpc": "2.0",
+                "id": 120,
+                "method": "tools/call",
+                "params": {
+                    "name": "lts_team_ratchet",
+                    "arguments": {
+                        "problem_id": "Erdos.Ratchet",
+                        "lemma_name": "aux_bound",
+                        "author": "agent-1",
+                        "hypothesis": "direct Nat.le_succ",
+                        "sorry_count": 0,
+                        "lean_code": clean_code,
+                    },
+                },
+            },
+            self.db_path,
+            self.team_dir,
+        )
+        r6 = json.loads(rpc["result"]["content"][0]["text"])
+        self.assertTrue(r6["ok"])
+        self.assertEqual(r6["decision"], "keep")
+        self.assertTrue(r6["promoted_to_proved"])
+        self.assertEqual(r6["attempts"], 6)
+        self.assertEqual(r6["best_ratchet"]["sorry_count"], 0)
+        self.assertEqual(r6["best_ratchet"]["prooflen_bytes"], len(clean_code.encode("utf-8")))
+
+        plan_done = load_plan("Erdos.Ratchet", self.team_dir)
+        lemma = plan_done["lemmas"][0]
+        self.assertEqual(lemma["status"], "proved")
+        self.assertEqual(lemma["proved_by"], "agent-1")
+        self.assertIsNone(lemma["claimed_by"])
+        self.assertEqual(lemma["lease_until"], 0)
+        self.assertEqual(lemma["lean_code"], clean_code)
+
+        exp = export_lts_board("Erdos.Ratchet", team_dir=self.team_dir)
+        self.assertEqual(exp["progress"], "1/1 lemmas proved")
+        self.assertIn("DONE: board #1 aux_bound", exp["lts_done_posts"][0])
+        self.assertIn(clean_code, exp["assembled_lean"])
+        self.assertIn("-- uses board #1 aux_bound · by @agent-1", exp["assembled_lean"])
 
 
 if __name__ == "__main__":

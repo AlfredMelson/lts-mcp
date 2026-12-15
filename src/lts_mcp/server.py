@@ -35,6 +35,7 @@ from .teamwork import (
     get_plan_status,
     load_plan,
     post_result,
+    record_ratchet,
 )
 
 PROTOCOL_VERSION = "2024-11-05"
@@ -195,6 +196,23 @@ TOOLS: list[dict[str, Any]] = [
         },
     },
     {
+        "name": "lts_team_ratchet",
+        "description": "Teamwork Mode (Autoresearch Proof Ratchet): record a lemma proof attempt and monotonically keep lower sorry_count (or shorter prooflen_bytes on ties); auto-promotes lint-clean 0-sorry proofs.",
+        "inputSchema": {
+            "type": "object",
+            "required": ["problem_id", "lemma_name", "author", "hypothesis", "sorry_count"],
+            "properties": {
+                "problem_id": {"type": "string"},
+                "lemma_name": {"type": "string"},
+                "author": {"type": "string"},
+                "hypothesis": {"type": "string", "description": "Proof angle or tactic hypothesis tested in this attempt."},
+                "sorry_count": {"type": "integer", "minimum": 0, "description": "Remaining sorry count (0 when proved)."},
+                "prooflen_bytes": {"type": "integer", "minimum": 0, "default": 0, "description": "UTF-8 byte length (auto-computed from lean_code if 0)."},
+                "lean_code": {"type": "string", "default": "", "description": "Optional Lean 4 proof snippet (lint-checked when sorry_count=0)."},
+            },
+        },
+    },
+    {
         "name": "lts_team_export_plan",
         "description": "Teamwork Mode: export LTS Team Board `PLAN:` / `DONE:` posts + assembled Lean skeleton with teammate credit headers.",
         "inputSchema": {
@@ -265,9 +283,9 @@ TOOLS: list[dict[str, Any]] = [
 ALL_TOOL_NAMES: frozenset[str] = frozenset(t["name"] for t in TOOLS)
 
 ROLE_TOOLS: dict[str, frozenset[str]] = {
-    "solver": frozenset({"lts_find_problems", "lts_problem_state", "lts_check_competing_prs", "lts_wiki_search", "lts_wiki_unlocks", "lts_submit_preflight"}),
+    "solver": frozenset({"lts_find_problems", "lts_problem_state", "lts_check_competing_prs", "lts_wiki_search", "lts_wiki_unlocks", "lts_submit_preflight", "lts_team_ratchet"}),
     "reviewer": frozenset({"lts_review_next", "lts_problem_state", "lts_wiki_decl", "lts_check_competing_prs", "lts_status"}),
-    "team": frozenset({"lts_wiki_frontier", "lts_problem_state", "lts_team_create_plan", "lts_team_status", "lts_team_claim_lemma", "lts_team_post_result", "lts_team_export_plan"}),
+    "team": frozenset({"lts_wiki_frontier", "lts_problem_state", "lts_team_create_plan", "lts_team_status", "lts_team_claim_lemma", "lts_team_post_result", "lts_team_ratchet", "lts_team_export_plan"}),
     "science": frozenset({"lts_science_problems", "lts_status", "lts_team_create_plan", "lts_team_status"}),
     "ops": frozenset({"lts_status", "lts_sync", "lts_refresh_live", "lts_check_competing_prs"}),
 }
@@ -706,6 +724,21 @@ def handle_tool(
             lemma_name=str(args.get("lemma_name") or ""),
             lean_code=str(args.get("lean_code") or ""),
             note=str(args.get("note") or ""),
+            team_dir=team_dir,
+        )
+
+    if name == "lts_team_ratchet":
+        raw_lean_code = args.get("lean_code")
+        if raw_lean_code is not None and not isinstance(raw_lean_code, str):
+            raise ValueError("argument lean_code must be a string")
+        return record_ratchet(
+            problem_id=_require_str(args, "problem_id"),
+            lemma_name=_require_str(args, "lemma_name"),
+            author=_require_str(args, "author"),
+            hypothesis=_require_str(args, "hypothesis"),
+            sorry_count=_require_int(args, "sorry_count"),
+            prooflen_bytes=_opt_int(args, "prooflen_bytes", 0),
+            lean_code=raw_lean_code or "",
             team_dir=team_dir,
         )
 

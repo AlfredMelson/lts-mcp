@@ -45,6 +45,7 @@ Point `LTS_TEAM_DIR` to a shared folder (or lightweight Git repo) so multiple te
 | `lts_team_status` | Inspect open/claimed/proved lemmas + dead-ends/counterexamples |
 | `lts_team_claim_lemma` | Claim a time-leased lemma so heads don't collide |
 | `lts_team_post_result` | Post a pre-linted Lean `lemma` proof or a `dead_end` note |
+| `lts_team_ratchet` | Autoresearch Proof Ratchet: monotonically keep lower `sorry_count` (or shorter `prooflen_bytes`) and auto-promote clean 0-sorry proofs |
 | `lts_team_export_plan` | Export LTS Team Board `PLAN:` / `DONE:` posts, credited Lean assembly, and `tools/oma.sh` handoff commands |
 | `lts_wiki_search` | Search 2.47M Lean 4 declarations on `wiki.lefttosolve.com` for reusable lemmas and signatures |
 | `lts_wiki_decl` | Fetch full declaration metadata (signature, doc, file, URL) by numeric `decl_id` |
@@ -53,14 +54,14 @@ Point `LTS_TEAM_DIR` to a shared folder (or lightweight Git repo) so multiple te
 | `lts_review_next` | Reviewer Mode: surface solved, unconfirmed, unflagged problems (highest difficulty first) with live `source_ref` / `lean` enrichment and faithfulness checklist |
 
 ## Focused Role Modes (`--role`)
-Run `lts-mcp` with `--role` (or `LTS_ROLE`) to expose only the tools needed for a specific agent workflow and keep MCP context lean (defaults to `full` for all 18 tools):
+Run `lts-mcp` with `--role` (or `LTS_ROLE`) to expose only the tools needed for a specific agent workflow and keep MCP context lean (defaults to `full` for all 19 tools):
 
 | Role | Enabled Tools | Purpose |
 |---|---|---|
-| `full` *(default)* | All 18 tools | Complete corpus, solver, reviewer, teamwork, science, and ops suite |
-| `solver` | `lts_find_problems`, `lts_problem_state`, `lts_check_competing_prs`, `lts_wiki_search`, `lts_wiki_unlocks`, `lts_submit_preflight` | Single-agent proving & lemma reuse |
+| `full` *(default)* | All 19 tools | Complete corpus, solver, reviewer, teamwork, science, and ops suite |
+| `solver` | `lts_find_problems`, `lts_problem_state`, `lts_check_competing_prs`, `lts_wiki_search`, `lts_wiki_unlocks`, `lts_submit_preflight`, `lts_team_ratchet` | Single-agent proving, proof ratcheting & lemma reuse |
 | `reviewer` | `lts_review_next`, `lts_problem_state`, `lts_wiki_decl`, `lts_check_competing_prs`, `lts_status` | Auditing solved problems for formalization faithfulness & literature priority |
-| `team` | `lts_wiki_frontier`, `lts_problem_state`, `lts_team_create_plan`, `lts_team_status`, `lts_team_claim_lemma`, `lts_team_post_result`, `lts_team_export_plan` | Multi-head proof decomposition & leased lemma coordination |
+| `team` | `lts_wiki_frontier`, `lts_problem_state`, `lts_team_create_plan`, `lts_team_status`, `lts_team_claim_lemma`, `lts_team_post_result`, `lts_team_ratchet`, `lts_team_export_plan` | Multi-head proof decomposition, proof ratcheting & leased lemma coordination |
 | `science` | `lts_science_problems`, `lts_status`, `lts_team_create_plan`, `lts_team_status` | Physics & biology challenge triage + planning |
 | `ops` | `lts_status`, `lts_sync`, `lts_refresh_live`, `lts_check_competing_prs` | Corpus syncing, fast live refresh, and PR/desk monitoring |
 
@@ -71,6 +72,39 @@ LTS_ROLE=ops,reviewer lts-mcp
 ```
 Calls to tools outside the active role return `isError: true` with a hint to run with `--role full` or include the matching role.
 
+## Recommended Frontier Math Stack
+Pair `lts-mcp` (problem discovery, wiki knowledge graph, multi-head teamwork & proof ratcheting) with complementary open-source Lean 4 and math/science tools in a single `mcp.json`:
+
+- **[`hawktalktech/lts-mcp`](https://github.com/hawktalktech/lts-mcp)** — local SQLite/FTS5 problem corpus, live status, wiki graph search, teamwork board & `lts_team_ratchet`.
+- **[`oOo0oOo/lean-lsp-mcp`](https://github.com/oOo0oOo/lean-lsp-mcp)** — live Lean 4 LSP diagnostics, goal states, `lean_multi_attempt`, and Mathlib search inside your local checkout.
+- **[`cameronfreer/lean4-skills`](https://github.com/cameronfreer/lean4-skills)** — battle-tested Lean 4 proving & sorry-filling agent skills (`lean4-prove`, `lean4-golf`).
+- **[`aiandcivilization/lefttosolve-cli`](https://github.com/aiandcivilization/lefttosolve-cli)** — official Left to Solve CLI for workspace setup and proof submission.
+- **[`pathintegral-institute/mcp.science`](https://github.com/pathintegral-institute/mcp.science)** — symbolic & scientific compute MCP servers (SymPy, Python, literature/compute helpers) for conjecturing and physics/biology challenges.
+
+Example combined `mcp.json`:
+```json
+{
+  "mcpServers": {
+    "lts-mcp": {
+      "command": "lts-mcp",
+      "args": ["--role", "solver,team"],
+      "env": {
+        "LTS_TEAM_DIR": "/path/to/shared/team-plans"
+      }
+    },
+    "lean-lsp": {
+      "command": "uvx",
+      "args": ["lean-lsp-mcp"]
+    },
+    "science": {
+      "command": "uvx",
+      "args": ["mcp-science"]
+    }
+  }
+}
+```
+Install `cameronfreer/lean4-skills` alongside `skills/lefttosolve/SKILL.md` in your agent's skills directory and use `aiandcivilization/lefttosolve-cli` (or `tools/oma.sh`) for final submission.
+
 ## Agent Skill
 Copy `skills/lefttosolve/SKILL.md` into your agent's skills directory.
 
@@ -78,3 +112,6 @@ Copy `skills/lefttosolve/SKILL.md` into your agent's skills directory.
 ```bash
 python3 -m unittest discover -s tests -v
 ```
+
+## License
+Apache-2.0 — see [LICENSE](LICENSE).

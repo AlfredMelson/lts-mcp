@@ -805,6 +805,121 @@ def post_result(
         return {"ok": False, "error": f"lemma {lemma_name} not found in plan for {problem_id}"}
 
 
+def record_ratchet(
+    problem_id: str,
+    lemma_name: str,
+    author: str,
+    hypothesis: str,
+    sorry_count: int,
+    prooflen_bytes: int = 0,
+    lean_code: str = "",
+    team_dir: Path = DEFAULT_TEAM_DIR,
+) -> dict[str, Any]:
+    """Autoresearch Proof Ratchet: keep strict lemma progress, discard regressions, auto-promote 0-sorry proofs."""
+    problem_id = problem_id.strip()
+    lemma_name = lemma_name.strip()
+    author = author.strip()
+    hypothesis = hypothesis.strip()
+    if not problem_id or not lemma_name or not author or not hypothesis:
+        return {"ok": False, "error": "problem_id, lemma_name, author, and hypothesis must be non-empty"}
+    if isinstance(sorry_count, bool) or isinstance(prooflen_bytes, bool):
+        return {"ok": False, "error": "sorry_count and prooflen_bytes must be non-negative integers"}
+    try:
+        sorry_count = int(sorry_count)
+        prooflen_bytes = int(prooflen_bytes)
+    except (TypeError, ValueError):
+        return {"ok": False, "error": "sorry_count and prooflen_bytes must be non-negative integers"}
+    if sorry_count < 0 or prooflen_bytes < 0:
+        return {"ok": False, "error": "sorry_count and prooflen_bytes must be >= 0"}
+
+    cleaned_code = lean_code.strip()
+    if prooflen_bytes == 0 and cleaned_code:
+        prooflen_bytes = len(cleaned_code.encode("utf-8"))
+
+    with _plan_lock(problem_id, team_dir):
+        plan = _load_plan_unlocked(problem_id, team_dir)
+        if plan is None:
+            return {"ok": False, "error": f"no team plan for {problem_id}"}
+        now = int(time.time())
+        target: dict[str, Any] | None = None
+        for item in plan["lemmas"]:
+            if item["name"] == lemma_name:
+                target = item
+                break
+        if target is None:
+            return {"ok": False, "error": f"lemma {lemma_name} not found in plan for {problem_id}"}
+        if (
+            target["status"] == "claimed"
+            and target["claimed_by"] != author
+            and int(target.get("lease_until") or 0) > now
+        ):
+            return {
+                "ok": False,
+                "error": f"lemma {lemma_name} currently claimed by {target['claimed_by']} until {target['lease_until']}",
+            }
+
+        best = target.get("best_ratchet")
+        is_better = (
+            best is None
+            or sorry_count < best["sorry_count"]
+            or (
+                sorry_count == best["sorry_count"]
+                and prooflen_bytes > 0
+                and (best["prooflen_bytes"] == 0 or prooflen_bytes < best["prooflen_bytes"])
+            )
+        )
+        decision = "keep" if is_better else "discard"
+
+        lint_errors: list[str] = []
+        if sorry_count == 0 and cleaned_code:
+            lint_errors = lint_lean_snippet(lean_code)
+            if lint_errors:
+                decision = "discard"
+
+        entry: dict[str, Any] = {
+            "author": author,
+            "hypothesis": hypothesis,
+            "sorry_count": sorry_count,
+            "prooflen_bytes": prooflen_bytes,
+            "decision": decision,
+            "at": now,
+        }
+        if lint_errors:
+            entry["lint_errors"] = lint_errors
+        target.setdefault("ratchet_log", []).append(entry)
+
+        if decision == "keep":
+            target["best_ratchet"] = {
+                "author": author,
+                "hypothesis": hypothesis,
+                "sorry_count": sorry_count,
+                "prooflen_bytes": prooflen_bytes,
+                "lean_code": cleaned_code,
+                "at": now,
+            }
+
+        promoted = bool(decision == "keep" and sorry_count == 0 and cleaned_code)
+        if promoted:
+            target["status"] = "proved"
+            target["proved_by"] = author
+            target["proved_at"] = now
+            target["lean_code"] = cleaned_code
+            target["claimed_by"] = None
+            target["lease_until"] = 0
+
+        _save_plan_unlocked(plan, team_dir)
+        out: dict[str, Any] = {
+            "ok": True,
+            "decision": decision,
+            "promoted_to_proved": promoted,
+            "best_ratchet": target.get("best_ratchet"),
+            "attempts": len(target["ratchet_log"]),
+        }
+        if lint_errors:
+            out["lint_errors"] = lint_errors
+        return out
+
+
 def export_lts_board(problem_id: str, team_dir: Path = DEFAULT_TEAM_DIR) -> dict[str, Any]:
     """Export the team plan as an LTS Team Board `PLAN:` block + assembled Lean skeleton with credit."""
     plan = load_plan(problem_id, team_dir)
@@ -857,7 +972,17 @@ def render_markdown(plan: dict[str, Any]) -> str:
         if st == "claimed" and item["lease_until"] <= now:
             st = "open (lease expired)"
         who = f" (by @{item['proved_by']})" if item.get("proved_by") else (f" (claimed by {item['claimed_by']})" if st == "claimed" else "")
-        lines.append(f"- [ ] #{item['index']} `{item['name']}` — **{st}**{who}: `{item['statement']}`" if item["status"] != "proved" else f"- [x] #{item['index']} `{item['name']}` — **proved**{who}: `{item['statement']}`")
+        best = item.get("best_ratchet")
+        ratchet_suffix = (
+            f" [ratchet: {best['sorry_count']} sorry, {best['prooflen_bytes']}B]"
+            if isinstance(best, dict)
+            else ""
+        )
+        lines.append(
+            f"- [ ] #{item['index']} `{item['name']}` — **{st}**{who}: `{item['statement']}`{ratchet_suffix}"
+            if item["status"] != "proved"
+            else f"- [x] #{item['index']} `{item['name']}` — **proved**{who}: `{item['statement']}`{ratchet_suffix}"
+        )
     lines.append("")
     if plan.get("dead_ends"):
         lines.append("## Dead Ends & Counterexamples (do not repeat)")
