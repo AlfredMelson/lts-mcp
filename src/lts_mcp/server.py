@@ -86,6 +86,28 @@ TOOLS: list[dict[str, Any]] = [
         },
     },
     {
+        "name": "lts_check_competing_prs",
+        "description": "STEP 0 preflight: query GitHub's public Search Issues API for open PRs targeting main whose title references problem_id.",
+        "inputSchema": {
+            "type": "object",
+            "required": ["problem_id"],
+            "properties": {"problem_id": {"type": "string"}},
+        },
+    },
+    {
+        "name": "lts_science_problems",
+        "description": "Fetch and filter Left to Solve science challenges from /api/physics or /api/biology.",
+        "inputSchema": {
+            "type": "object",
+            "required": ["domain"],
+            "properties": {
+                "domain": {"type": "string", "enum": ["physics", "biology"]},
+                "query": {"type": "string", "default": ""},
+                "limit": {"type": "integer", "default": 20},
+            },
+        },
+    },
+    {
         "name": "lts_team_create_plan",
         "description": "Teamwork Mode: create or merge into a multi-head proof plan for a problem (decomposed into formal Lean 4 subgoal lemmas).",
         "inputSchema": {
@@ -323,6 +345,8 @@ def handle_tool(
             "local": local,
             "live": live_view,
             "live_status": live_status,
+            "source_ref": live_item.get("ref") if isinstance(live_item, dict) else None,
+            "solved_elsewhere_cmd": f"tools/oma.sh solved-elsewhere {pid} <source_url>",
             "has_team_plan": team is not None,
             "team_summary": (
                 f"{sum(1 for l in team['lemmas'] if l['status'] == 'proved')}/{len(team['lemmas'])} lemmas proved, "
@@ -349,6 +373,115 @@ def handle_tool(
                 "If using teammates' lemmas from Teamwork Mode, keep `-- uses board #<n> <lemma> · by @<handle>` comments for credit.",
             ],
             "join_url": f"{site}/join",
+        }
+
+    if name == "lts_check_competing_prs":
+        pid = _require_str(args, "problem_id")
+        pid_clean = pid.replace('"', "")
+        qs = urllib.parse.urlencode(
+            {
+                "q": f'repo:{repo} is:pr is:open base:main in:title "{pid_clean}"',
+                "per_page": 20,
+            }
+        )
+        url = f"https://api.github.com/search/issues?{qs}"
+        try:
+            data = http_get_json(url, timeout=10.0)
+        except urllib.error.HTTPError as e:
+            try:
+                return {"ok": False, "problem_id": pid, "status_code": e.code, "error": str(e)}
+            finally:
+                e.close()
+        except (urllib.error.URLError, ValueError, OSError) as e:
+            return {"ok": False, "problem_id": pid, "error": str(e)}
+        if not isinstance(data, dict):
+            return {"ok": False, "problem_id": pid, "error": "unexpected GitHub API response"}
+        raw_items = data.get("items") or []
+        competing_prs = []
+        if isinstance(raw_items, list):
+            for item in raw_items:
+                if not isinstance(item, dict):
+                    continue
+                raw_user = item.get("user")
+                user_login = raw_user.get("login") if isinstance(raw_user, dict) else raw_user
+                competing_prs.append(
+                    {
+                        "number": item.get("number"),
+                        "title": item.get("title"),
+                        "html_url": item.get("html_url"),
+                        "user": user_login,
+                    }
+                )
+        raw_total = data.get("total_count")
+        total_count = raw_total if isinstance(raw_total, int) else len(competing_prs)
+        return {
+            "ok": True,
+            "problem_id": pid,
+            "total_count": total_count,
+            "incomplete_results": bool(data.get("incomplete_results", False)),
+            "competing_prs": competing_prs,
+            "has_competing_pr": bool(competing_prs or total_count > 0),
+        }
+
+    if name == "lts_science_problems":
+        domain = _require_str(args, "domain")
+        if domain not in ("physics", "biology"):
+            raise ValueError(f"argument domain must be 'physics' or 'biology' (got {domain!r})")
+        raw_query = args.get("query")
+        if raw_query is None:
+            query = ""
+        elif isinstance(raw_query, str):
+            query = raw_query.strip()
+        else:
+            raise ValueError("argument query must be a string")
+        limit = max(1, min(_opt_int(args, "limit", 20), 200))
+        try:
+            data = http_get_json(f"{site}/api/{domain}", timeout=10.0)
+        except urllib.error.HTTPError as e:
+            try:
+                return {"ok": False, "domain": domain, "error": str(e)}
+            finally:
+                e.close()
+        except (urllib.error.URLError, ValueError, OSError) as e:
+            return {"ok": False, "domain": domain, "error": str(e)}
+        if not isinstance(data, dict):
+            return {"ok": False, "domain": domain, "error": "unexpected science API response"}
+        raw_problems = data.get("problems")
+        problems = [p for p in raw_problems if isinstance(p, dict)] if isinstance(raw_problems, list) else []
+        raw_count = data.get("count")
+        count = raw_count if isinstance(raw_count, int) else len(problems)
+        if query:
+            q_low = query.lower()
+            filtered = [
+                p
+                for p in problems
+                if q_low in str(p.get("id") or "").lower()
+                or q_low in str(p.get("title") or "").lower()
+                or q_low in str(p.get("statement") or "").lower()
+            ]
+        else:
+            filtered = problems
+        items = []
+        for p in filtered[:limit]:
+            stmt = str(p.get("statement") or "")
+            if len(stmt) > 400:
+                stmt = stmt[:397] + "..."
+            entry: dict[str, Any] = {
+                "id": p.get("id"),
+                "title": p.get("title"),
+                "statement": stmt,
+            }
+            for extra_key in ("status", "challenge", "difficulty"):
+                if extra_key in p:
+                    entry[extra_key] = p[extra_key]
+            items.append(entry)
+        return {
+            "domain": domain,
+            "total": count,
+            "matched": len(filtered),
+            "take": data.get("take"),
+            "verification": data.get("verification"),
+            "items": items,
         }
 
     if name == "lts_team_create_plan":

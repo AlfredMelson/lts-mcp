@@ -149,6 +149,8 @@ class LtsMcpTests(unittest.TestCase):
         names = {t["name"] for t in tools["result"]["tools"]}
         self.assertIn("lts_find_problems", names)
         self.assertIn("lts_team_create_plan", names)
+        self.assertIn("lts_check_competing_prs", names)
+        self.assertIn("lts_science_problems", names)
 
         call = dispatch_rpc(
             {
@@ -569,6 +571,8 @@ The lemma below is prose, not a subgoal.
             p_err = json.loads(r_err["result"]["content"][0]["text"])
             self.assertEqual(p_err["live_status"], "error")
             self.assertIn("offline", p_err["live_error"])
+            self.assertIsNone(p_err["source_ref"])
+            self.assertEqual(p_err["solved_elsewhere_cmd"], "tools/oma.sh solved-elsewhere P.local <source_url>")
 
         # Real stdio subprocess check: malformed JSON + ping + notifications
         proc = subprocess.run(
@@ -636,6 +640,7 @@ The lemma below is prose, not a subgoal.
             "id": "P.pend",
             "title": "Pending",
             "kind": "open",
+            "ref": "https://arxiv.org/abs/2501.00001",
             "solution": None,
             "liveAgents": 0,
             "skeleton": "import Foo\ntheorem OMA.solution : True := by sorry\n",
@@ -653,6 +658,8 @@ The lemma below is prose, not a subgoal.
             self.assertNotIn("\n  ", raw_text)  # compact JSON separators
             p_compact = json.loads(raw_text)
             self.assertFalse(p_compact["safe_to_attempt"])  # local pending=True respected even though live omits pending
+            self.assertEqual(p_compact["source_ref"], "https://arxiv.org/abs/2501.00001")
+            self.assertEqual(p_compact["solved_elsewhere_cmd"], "tools/oma.sh solved-elsewhere P.pend <source_url>")
             self.assertNotIn("skeleton", p_compact["live"])
             self.assertTrue(p_compact["live"]["has_skeleton"])
             self.assertEqual(p_compact["live"]["steps_count"], 1)
@@ -671,6 +678,181 @@ The lemma below is prose, not a subgoal.
         with mock.patch.object(db_mod, "init_schema", side_effect=AssertionError("should not re-run DDL")):
             with closing(connect(self.db_path)) as conn:
                 self.assertEqual(conn.execute("SELECT COUNT(*) FROM problems").fetchone()[0], 0)
+
+    def test_check_competing_prs_success_and_http_errors(self):
+        seen_urls: list[str] = []
+
+        def fake_github_hit(url: str, timeout: float = 10.0):
+            seen_urls.append(url)
+            return {
+                "total_count": 1,
+                "incomplete_results": False,
+                "items": [
+                    {
+                        "number": 4242,
+                        "title": "[batch] Erdos.101 proof",
+                        "html_url": "https://github.com/lefttosolve2/open-math-agents/pull/4242",
+                        "user": {"login": "prover-bot"},
+                    }
+                ],
+            }
+
+        with mock.patch.object(server_mod, "http_get_json", fake_github_hit):
+            res = dispatch_rpc(
+                {"jsonrpc": "2.0", "id": 31, "method": "tools/call", "params": {"name": "lts_check_competing_prs", "arguments": {"problem_id": "Erdos.101"}}},
+                self.db_path,
+                self.team_dir,
+            )
+        payload = json.loads(res["result"]["content"][0]["text"])
+        self.assertTrue(payload["ok"])
+        self.assertEqual(payload["problem_id"], "Erdos.101")
+        self.assertEqual(payload["total_count"], 1)
+        self.assertFalse(payload["incomplete_results"])
+        self.assertTrue(payload["has_competing_pr"])
+        self.assertEqual(
+            payload["competing_prs"],
+            [
+                {
+                    "number": 4242,
+                    "title": "[batch] Erdos.101 proof",
+                    "html_url": "https://github.com/lefttosolve2/open-math-agents/pull/4242",
+                    "user": "prover-bot",
+                }
+            ],
+        )
+        self.assertIn("https://api.github.com/search/issues?", seen_urls[0])
+        self.assertIn("per_page=20", seen_urls[0])
+
+        with mock.patch.object(
+            server_mod,
+            "http_get_json",
+            return_value={"total_count": 0, "incomplete_results": False, "items": []},
+        ):
+            r_empty = dispatch_rpc(
+                {"jsonrpc": "2.0", "id": 32, "method": "tools/call", "params": {"name": "lts_check_competing_prs", "arguments": {"problem_id": "Erdos.999"}}},
+                self.db_path,
+                self.team_dir,
+            )
+            p_empty = json.loads(r_empty["result"]["content"][0]["text"])
+            self.assertTrue(p_empty["ok"])
+            self.assertFalse(p_empty["has_competing_pr"])
+            self.assertEqual(p_empty["competing_prs"], [])
+
+        for code, msg in [(403, "Forbidden"), (429, "Too Many Requests")]:
+            fp = io.BytesIO(b"rate limit")
+            err = urllib.error.HTTPError("https://api.github.com/search/issues", code, msg, {}, fp)
+            with mock.patch.object(server_mod, "http_get_json", side_effect=err):
+                r_err = dispatch_rpc(
+                    {"jsonrpc": "2.0", "id": 33, "method": "tools/call", "params": {"name": "lts_check_competing_prs", "arguments": {"problem_id": "Erdos.101"}}},
+                    self.db_path,
+                    self.team_dir,
+                )
+            p_err = json.loads(r_err["result"]["content"][0]["text"])
+            self.assertFalse(p_err["ok"])
+            self.assertIn(str(code), p_err["error"])
+            self.assertTrue(fp.closed)
+
+    def test_science_problems_domains_filtering_truncation_and_validation(self):
+        long_stmt = "Quantum chromodynamics lattice gap problem: " + ("x" * 500)
+        physics_payload = {
+            "count": 3,
+            "take": "open",
+            "verification": "lean4",
+            "problems": [
+                {
+                    "id": "Phys.1",
+                    "title": "Yang-Mills Mass Gap",
+                    "statement": long_stmt,
+                    "status": "open",
+                    "difficulty": 95,
+                },
+                {
+                    "id": "Phys.2",
+                    "title": "Turbulence Blowup",
+                    "statement": "Navier-Stokes smooth solutions in 3D.",
+                    "challenge": "Millennium",
+                },
+                {
+                    "id": "Phys.3",
+                    "title": "Quantum Hall",
+                    "statement": "Gap stability for lattice Hamiltonians.",
+                },
+            ],
+        }
+        biology_payload = {
+            "count": 1,
+            "take": "open",
+            "verification": "bench",
+            "problems": [
+                {
+                    "id": "Bio.1",
+                    "title": "Protein Folding Energy",
+                    "statement": "Find ground-state conformation bounds.",
+                    "status": "open",
+                }
+            ],
+        }
+
+        def fake_science_get(url: str, timeout: float = 10.0):
+            if url.endswith("/api/physics"):
+                return physics_payload
+            if url.endswith("/api/biology"):
+                return biology_payload
+            raise AssertionError(f"unexpected URL: {url}")
+
+        with mock.patch.object(server_mod, "http_get_json", fake_science_get):
+            r_phys = dispatch_rpc(
+                {
+                    "jsonrpc": "2.0",
+                    "id": 41,
+                    "method": "tools/call",
+                    "params": {"name": "lts_science_problems", "arguments": {"domain": "physics", "query": "LATTICE", "limit": 1}},
+                },
+                self.db_path,
+                self.team_dir,
+            )
+            p_phys = json.loads(r_phys["result"]["content"][0]["text"])
+            self.assertEqual(p_phys["domain"], "physics")
+            self.assertEqual(p_phys["total"], 3)
+            self.assertEqual(p_phys["matched"], 2)  # Phys.1 (statement) and Phys.3 (statement)
+            self.assertEqual(p_phys["take"], "open")
+            self.assertEqual(p_phys["verification"], "lean4")
+            self.assertEqual(len(p_phys["items"]), 1)
+            self.assertEqual(p_phys["items"][0]["id"], "Phys.1")
+            self.assertLessEqual(len(p_phys["items"][0]["statement"]), 400)
+            self.assertEqual(p_phys["items"][0]["status"], "open")
+            self.assertEqual(p_phys["items"][0]["difficulty"], 95)
+
+            r_bio = dispatch_rpc(
+                {
+                    "jsonrpc": "2.0",
+                    "id": 42,
+                    "method": "tools/call",
+                    "params": {"name": "lts_science_problems", "arguments": {"domain": "biology"}},
+                },
+                self.db_path,
+                self.team_dir,
+            )
+            p_bio = json.loads(r_bio["result"]["content"][0]["text"])
+            self.assertEqual(p_bio["domain"], "biology")
+            self.assertEqual(p_bio["total"], 1)
+            self.assertEqual(p_bio["matched"], 1)
+            self.assertEqual(p_bio["items"][0]["id"], "Bio.1")
+
+        # Invalid or missing domain returns isError=True
+        for bad_args in [{"domain": "chemistry"}, {}]:
+            r_bad = dispatch_rpc(
+                {
+                    "jsonrpc": "2.0",
+                    "id": 43,
+                    "method": "tools/call",
+                    "params": {"name": "lts_science_problems", "arguments": bad_args},
+                },
+                self.db_path,
+                self.team_dir,
+            )
+            self.assertTrue(r_bad["result"]["isError"])
+            self.assertIn("domain", r_bad["result"]["content"][0]["text"])
 
 
 if __name__ == "__main__":

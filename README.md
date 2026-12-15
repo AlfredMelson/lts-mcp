@@ -35,7 +35,9 @@ Point `LTS_TEAM_DIR` to a shared folder (or lightweight Git repo) so multiple te
 | `lts_status` | Local SQLite stats + live `lefttosolve.com/api/stats` |
 | `lts_sync` | Incremental sync of public problem metadata + review flags |
 | `lts_find_problems` | Millisecond SQL/FTS5 search (defaults to open, unflagged, unclaimed, unsolved) |
-| `lts_problem_state` | Ground-truth local + live state + active team plan summary |
+| `lts_problem_state` | Ground-truth local + live state + `source_ref` / `solved_elsewhere_cmd` + active team plan summary |
+| `lts_check_competing_prs` | STEP 0 preflight: query GitHub Search Issues API for open PRs referencing `problem_id` |
+| `lts_science_problems` | Fetch and filter open science challenges from `/api/physics` or `/api/biology` |
 | `lts_submit_preflight` | Safe submission route (Site Queue / `[batch]`) + lint checklist |
 | `lts_team_create_plan` | Create or merge a multi-head proof plan (`PLAN:` or structured lemmas) |
 | `lts_team_status` | Inspect open/claimed/proved lemmas + dead-ends/counterexamples |
