@@ -1938,7 +1938,7 @@ The lemma below is prose, not a subgoal.
                     "current": __version__,
                     "latest": "v9.9.9",
                     "update_available": True,
-                    "upgrade_cmd": "pip install --upgrade git+https://github.com/hawktalktech/lts-mcp.git",
+                    "upgrade_cmd": "pip install --upgrade lts-mcp",
                     "checked_at": 1700000000,
                 },
             ),
@@ -2098,7 +2098,7 @@ The lemma below is prose, not a subgoal.
         self.assertTrue(res_new["update_available"])
         self.assertEqual(res_new["current"], __version__)
         self.assertEqual(res_new["latest"], "v9.9.9")
-        self.assertIn("hawktalktech/lts-mcp.git", res_new["upgrade_cmd"])
+        self.assertEqual(res_new["upgrade_cmd"], "pip install --upgrade lts-mcp")
         self.assertEqual(len(calls), 1)
 
         # Cached within 24h: does not hit http_get_json again
@@ -2140,7 +2140,7 @@ The lemma below is prose, not a subgoal.
         self.assertFalse(res_err["update_available"])
         self.assertFalse(res_err["checked"])
         self.assertEqual(res_err["status"], "error")
-        self.assertIn("hawktalktech/lts-mcp.git", res_err["upgrade_cmd"])
+        self.assertEqual(res_err["upgrade_cmd"], "pip install --upgrade lts-mcp")
         self.assertIsInstance(res_err["checked_at"], int)
 
         # Offline URLError fails silently with negative-cache metadata
@@ -2180,6 +2180,7 @@ The lemma below is prose, not a subgoal.
         self.assertEqual(rc_wheel, 0)
         self.assertIn("--upgrade", run_mock.call_args[0][0])
         self.assertIn("--user", run_mock.call_args[0][0])
+        self.assertEqual(run_mock.call_args[0][0][-1], "lts-mcp")
 
     def test_http_get_text_gzip_and_truncation(self):
         import gzip

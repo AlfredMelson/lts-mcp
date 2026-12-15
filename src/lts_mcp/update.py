@@ -66,7 +66,7 @@ def check_for_update(
 ) -> dict[str, Any]:
     """Check GitHub releases/tags for a newer lts-mcp version, cached in SQLite meta."""
     repo = (repo or UPDATE_REPO).strip()
-    upgrade_cmd = f"pip install --upgrade git+https://github.com/{repo}.git"
+    upgrade_cmd = "pip install --upgrade lts-mcp"
     now = int(time.time())
 
     if not force:
@@ -206,7 +206,7 @@ def run_self_update(repo: str = UPDATE_REPO, repo_dir: Path | None = None) -> in
         "install",
         "--user",
         "--upgrade",
-        f"git+https://github.com/{repo}.git",
+        "lts-mcp",
     ]
     proc = subprocess.run(cmd, check=False)
     return int(proc.returncode)

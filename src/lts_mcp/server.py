@@ -1669,7 +1669,7 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument(
         "--update",
         action="store_true",
-        help="Upgrade lts-mcp via pip from GitHub and exit.",
+        help="Upgrade lts-mcp via PyPI (or git pull --ff-only for editable checkouts) and exit.",
     )
     args = ap.parse_args(argv)
     if args.check_update:
