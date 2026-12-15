@@ -122,6 +122,16 @@ Hard Math, Physics, and Biology problems rarely yield to a single one-shot promp
 - **[`aiandcivilization/lefttosolve-cli`](https://github.com/aiandcivilization/lefttosolve-cli)** — Companion TOON-first terminal CLI for `wiki.lefttosolve.com` & `tools/oma.sh`.
 - **[`pathintegral-institute/mcp.science`](https://github.com/pathintegral-institute/mcp.science)** — Sandboxed Python/SymPy for counterexamples and Physics/Biology numerical checks.
 
+### What's New (Updates)
+
+- **`v0.1.2` (PyPI + Professionalism Release):**
+  - Unified `v0.1.2` across PyPI (`pip install lts-mcp`), GitHub Releases, and `User-Agent` header.
+  - Restructured README into a plain-English human guide at the top and a compact `FOR AI AGENTS` reference below.
+  - Added GitHub Actions CI matrix (`Python 3.10 / 3.12 / 3.14` under `python3 -I -W error`) and PyPI-native `lts-mcp --update` (`pip install --upgrade lts-mcp`).
+- **`v0.1.0` (Initial Public Release):**
+  - 20 zero-dependency stdlib MCP tools across 5 composable `--role` profiles (`solver`, `reviewer`, `team`, `science`, `ops`, `full`).
+  - Local SQLite+FTS5 index with ETag `304` caching, cross-process `sync.lock` coalescing, Wiki 2.47M Lean 4 Knowledge Graph, fail-closed STEP 0 batch triage, multi-agent Teamwork Mode, and Autoresearch proof/bound ratchets.
+
 ### Updating & Tests
 
 ```bash
