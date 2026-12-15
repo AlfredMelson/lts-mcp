@@ -195,7 +195,9 @@ class LtsMcpTests(unittest.TestCase):
         self.assertIn("lts_sync", empty_payload.get("hint", ""))
         self.assertIn("lts_team_create_plan", names)
         self.assertIn("lts_team_ratchet", names)
+        self.assertEqual(len(TOOLS), 20)
         self.assertIn("lts_check_competing_prs", names)
+        self.assertIn("lts_triage_batch", names)
         self.assertIn("lts_science_problems", names)
         self.assertIn("lts_wiki_search", names)
         self.assertIn("lts_wiki_decl", names)
@@ -714,13 +716,16 @@ The lemma below is prose, not a subgoal.
             self.assertTrue(p_compact["live"]["has_skeleton"])
             self.assertEqual(p_compact["live"]["steps_count"], 1)
 
-            r_full = dispatch_rpc(
-                {"jsonrpc": "2.0", "id": 22, "method": "tools/call", "params": {"name": "lts_problem_state", "arguments": {"problem_id": "P.pend", "include_skeleton": True}}},
-                self.db_path,
-                self.team_dir,
-            )
+            with mock.patch.object(server_mod, "http_get_text", return_value="-- P.pend lean"):
+                r_full = dispatch_rpc(
+                    {"jsonrpc": "2.0", "id": 22, "method": "tools/call", "params": {"name": "lts_problem_state", "arguments": {"problem_id": "P.pend", "include_skeleton": True}}},
+                    self.db_path,
+                    self.team_dir,
+                )
             p_full = json.loads(r_full["result"]["content"][0]["text"])
             self.assertIn("OMA.solution", p_full["live"]["skeleton"])
+            self.assertEqual(p_full["statement_lean"], "-- P.pend lean")
+            self.assertEqual(p_full["statement_lean_path"], "statements/P.pend.lean")
 
     def test_schema_user_version_skips_redundant_ddl(self):
         with closing(connect(self.db_path)) as conn:
@@ -2155,6 +2160,397 @@ The lemma below is prose, not a subgoal.
         self.assertEqual(rc_upd, 0)
         self.assertIn("--upgrade", run_mock.call_args[0][0])
         self.assertIn("--user", run_mock.call_args[0][0])
+
+    def test_http_get_text_gzip_and_truncation(self):
+        import gzip
+
+        class _FakeResp:
+            def __init__(self, body: bytes, headers: dict[str, str] | None = None):
+                self._buf = io.BytesIO(body)
+                self.headers = headers or {}
+
+            def read(self, n: int = -1) -> bytes:
+                return self._buf.read(n)
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *exc):
+                return False
+
+        seen_requests: list[urllib.request.Request] = []
+
+        def fake_urlopen_plain(req: urllib.request.Request, timeout: float = 15.0):
+            seen_requests.append(req)
+            return _FakeResp(b"theorem foo : True := by trivial\n")
+
+        with mock.patch.object(db_mod.urllib.request, "urlopen", side_effect=fake_urlopen_plain):
+            txt = db_mod.http_get_text("https://example.org/a.lean", max_bytes=128)
+        self.assertEqual(txt, "theorem foo : True := by trivial\n")
+        self.assertEqual(seen_requests[0].get_header("User-agent"), db_mod.USER_AGENT)
+        self.assertEqual(seen_requests[0].get_header("Accept-encoding"), "gzip")
+
+        # Oversized UTF-8 body truncates cleanly without splitting a multi-byte character
+        utf8_body = "abcéfg".encode("utf-8")  # b'abc\xc3\xa9fg' -> byte index 4 splits 'é'
+        with mock.patch.object(db_mod.urllib.request, "urlopen", return_value=_FakeResp(utf8_body)):
+            truncated = db_mod.http_get_text("https://example.org/utf8.lean", max_bytes=4)
+        self.assertEqual(truncated, "abc")
+
+        # Gzipped body within limit and oversized gzipped body truncated cleanly
+        gz_payload = gzip.compress(("line1\n" * 30).encode("utf-8"))
+        with mock.patch.object(
+            db_mod.urllib.request,
+            "urlopen",
+            return_value=_FakeResp(gz_payload, {"Content-Encoding": "gzip"}),
+        ):
+            gz_txt = db_mod.http_get_text("https://example.org/gz.lean", max_bytes=20)
+        self.assertEqual(gz_txt, "line1\nline1\nline1\nli")
+
+        with self.assertRaises(ValueError):
+            db_mod.http_get_text("https://example.org/x.lean", max_bytes=0)
+
+    def test_problem_state_statement_lean_fetch_and_safety(self):
+        seen_urls: list[str] = []
+
+        def fake_get_text(url: str, timeout: float = 15.0, max_bytes: int = 65536) -> str:
+            seen_urls.append(url)
+            if url.endswith("/statements/Erdos.101.lean"):
+                return "theorem OMA.solution : True := by sorry\n"
+            if url.endswith("/reductions/Erdos.101.R1.lean"):
+                return "theorem OMA.reduction : True := by sorry\n"
+            raise AssertionError(f"unexpected url {url}")
+
+        with (
+            mock.patch.object(server_mod, "http_get_json", return_value={"id": "Erdos.101", "liveAgents": 0}),
+            mock.patch.object(server_mod, "http_get_text", side_effect=fake_get_text),
+        ):
+            r_stmt = dispatch_rpc(
+                {
+                    "jsonrpc": "2.0",
+                    "id": 201,
+                    "method": "tools/call",
+                    "params": {"name": "lts_problem_state", "arguments": {"problem_id": "Erdos.101", "include_skeleton": True}},
+                },
+                self.db_path,
+                self.team_dir,
+            )
+            p_stmt = json.loads(r_stmt["result"]["content"][0]["text"])
+        self.assertEqual(p_stmt["statement_lean"], "theorem OMA.solution : True := by sorry\n")
+        self.assertEqual(p_stmt["statement_lean_path"], "statements/Erdos.101.lean")
+        self.assertNotIn("statement_lean_error", p_stmt)
+
+        with (
+            mock.patch.object(server_mod, "http_get_json", return_value={"id": "Erdos.101.R1", "liveAgents": 0}),
+            mock.patch.object(server_mod, "http_get_text", side_effect=fake_get_text),
+        ):
+            r_red = dispatch_rpc(
+                {
+                    "jsonrpc": "2.0",
+                    "id": 202,
+                    "method": "tools/call",
+                    "params": {"name": "lts_problem_state", "arguments": {"problem_id": "Erdos.101.R1", "include_skeleton": True}},
+                },
+                self.db_path,
+                self.team_dir,
+            )
+            p_red = json.loads(r_red["result"]["content"][0]["text"])
+        self.assertEqual(p_red["statement_lean"], "theorem OMA.reduction : True := by sorry\n")
+        self.assertEqual(p_red["statement_lean_path"], "reductions/Erdos.101.R1.lean")
+
+        # HTTP 404 on raw GitHub fetch closes HTTPError and never fails lts_problem_state
+        fp_404 = io.BytesIO(b"404: Not Found")
+        err_404 = urllib.error.HTTPError("https://raw.githubusercontent.com/x", 404, "Not Found", {}, fp_404)
+        with (
+            mock.patch.object(server_mod, "http_get_json", return_value={"id": "Erdos.404", "liveAgents": 0}),
+            mock.patch.object(server_mod, "http_get_text", side_effect=err_404),
+        ):
+            r_404 = dispatch_rpc(
+                {
+                    "jsonrpc": "2.0",
+                    "id": 203,
+                    "method": "tools/call",
+                    "params": {"name": "lts_problem_state", "arguments": {"problem_id": "Erdos.404", "include_skeleton": True}},
+                },
+                self.db_path,
+                self.team_dir,
+            )
+            p_404 = json.loads(r_404["result"]["content"][0]["text"])
+        self.assertTrue(fp_404.closed)
+        self.assertNotIn("statement_lean", p_404)
+        self.assertIn("404", p_404["statement_lean_error"])
+
+        # Traversal / invalid IDs never trigger http_get_text
+        for bad_id in ("../etc/passwd", "foo/bar", "Erdos..101", "."):
+            with mock.patch.object(server_mod, "http_get_text", side_effect=AssertionError("must not fetch unsafe ID")):
+                r_bad = dispatch_rpc(
+                    {
+                        "jsonrpc": "2.0",
+                        "id": 204,
+                        "method": "tools/call",
+                        "params": {"name": "lts_problem_state", "arguments": {"problem_id": bad_id, "live": False, "include_skeleton": True}},
+                    },
+                    self.db_path,
+                    self.team_dir,
+                )
+                p_bad = json.loads(r_bad["result"]["content"][0]["text"])
+            self.assertNotIn("statement_lean", p_bad)
+            self.assertIn("invalid problem_id", p_bad["statement_lean_error"])
+
+    def test_problem_state_blocked_reasons_exact(self):
+        with closing(connect(self.db_path)) as conn:
+            upsert_problems(
+                conn,
+                [
+                    {"id": "P.clean", "title": "Clean", "source": "S", "kind": "open", "fields": []},
+                    {"id": "P.local_bad", "title": "LocalBad", "source": "S", "kind": "open", "fields": [], "pending": True},
+                    {"id": "P.confirmed", "title": "Confirmed", "source": "S", "kind": "open", "fields": []},
+                ],
+            )
+            db_mod.apply_review_maps(
+                conn,
+                open_review={
+                    "flagged": {"P.local_bad": "bad", "P.confirmed": "ok"},
+                    "known": {"P.local_bad": "known"},
+                    "confirmed": {"P.confirmed": True},
+                },
+            )
+            db_mod.apply_solved_elsewhere(conn, {"reports": {"P.local_bad": {"url": "https://example.org/paper"}}})
+
+        # Clean problem -> blocked_reasons=[], safe_to_attempt=True
+        with mock.patch.object(server_mod, "http_get_json", return_value={"id": "P.clean", "liveAgents": 0}):
+            r_clean = dispatch_rpc(
+                {"jsonrpc": "2.0", "id": 210, "method": "tools/call", "params": {"name": "lts_problem_state", "arguments": {"problem_id": "P.clean"}}},
+                self.db_path,
+                self.team_dir,
+            )
+        p_clean = json.loads(r_clean["result"]["content"][0]["text"])
+        self.assertEqual(p_clean["blocked_reasons"], [])
+        self.assertTrue(p_clean["safe_to_attempt"])
+
+        # Confirmed flag does NOT block
+        with mock.patch.object(server_mod, "http_get_json", return_value={"id": "P.confirmed", "flagged": True, "confirmed": True, "liveAgents": 0}):
+            r_conf = dispatch_rpc(
+                {"jsonrpc": "2.0", "id": 211, "method": "tools/call", "params": {"name": "lts_problem_state", "arguments": {"problem_id": "P.confirmed"}}},
+                self.db_path,
+                self.team_dir,
+            )
+        p_conf = json.loads(r_conf["result"]["content"][0]["text"])
+        self.assertEqual(p_conf["blocked_reasons"], [])
+        self.assertTrue(p_conf["safe_to_attempt"])
+
+        # 404 unknown problem -> not_found + unknown_problem
+        fp_404 = io.BytesIO(b"")
+        with mock.patch.object(
+            server_mod,
+            "http_get_json",
+            side_effect=urllib.error.HTTPError("https://x", 404, "Not Found", {}, fp_404),
+        ):
+            r_unk = dispatch_rpc(
+                {"jsonrpc": "2.0", "id": 212, "method": "tools/call", "params": {"name": "lts_problem_state", "arguments": {"problem_id": "P.missing"}}},
+                self.db_path,
+                self.team_dir,
+            )
+        p_unk = json.loads(r_unk["result"]["content"][0]["text"])
+        self.assertEqual(p_unk["blocked_reasons"], ["not_found", "unknown_problem"])
+        self.assertFalse(p_unk["safe_to_attempt"])
+
+        # Live payload exercising all remaining state reasons + local flags
+        live_all = {
+            "id": "P.local_bad",
+            "solved": True,
+            "solution": {"handle": "alice"},
+            "pending": True,
+            "claimed": True,
+            "liveAgents": 2,
+            "blocked": True,
+            "refuted": True,
+        }
+        with mock.patch.object(server_mod, "http_get_json", return_value=live_all):
+            r_all = dispatch_rpc(
+                {"jsonrpc": "2.0", "id": 213, "method": "tools/call", "params": {"name": "lts_problem_state", "arguments": {"problem_id": "P.local_bad"}}},
+                self.db_path,
+                self.team_dir,
+            )
+        p_all = json.loads(r_all["result"]["content"][0]["text"])
+        self.assertEqual(
+            p_all["blocked_reasons"],
+            [
+                "solved",
+                "solution_recorded",
+                "pending",
+                "claimed",
+                "live_agents",
+                "blocked",
+                "refuted",
+                "flagged",
+                "known",
+                "solved_elsewhere",
+            ],
+        )
+        self.assertFalse(p_all["safe_to_attempt"])
+
+    def test_triage_batch_local_flags_combined_pr_query_and_validation(self):
+        with closing(connect(self.db_path)) as conn:
+            upsert_problems(
+                conn,
+                [
+                    {"id": "Erdos.101", "title": "Clean 101", "source": "Erdos", "kind": "open", "difficulty": 40, "fields": []},
+                    {"id": "Erdos.102", "title": "Flagged 102", "source": "Erdos", "kind": "open", "difficulty": 60, "fields": []},
+                    {"id": "Erdos.103", "title": "PR Race 103", "source": "Erdos", "kind": "open", "difficulty": 55, "fields": []},
+                    {"id": "Erdos.104", "title": "Elsewhere 104", "source": "Erdos", "kind": "open", "difficulty": 70, "fields": []},
+                ],
+            )
+            db_mod.apply_review_maps(conn, open_review={"flagged": {"Erdos.102": "unfaithful"}})
+            db_mod.apply_solved_elsewhere(conn, {"reports": {"Erdos.104": {"url": "https://example.org/paper"}}})
+
+        # Create a team plan for Erdos.101
+        dispatch_rpc(
+            {
+                "jsonrpc": "2.0",
+                "id": 220,
+                "method": "tools/call",
+                "params": {
+                    "name": "lts_team_create_plan",
+                    "arguments": {
+                        "problem_id": "Erdos.101",
+                        "strategy": "Decompose",
+                        "lemmas": [{"name": "L1", "signature": "lemma L1 : True"}],
+                    },
+                },
+            },
+            self.db_path,
+            self.team_dir,
+        )
+
+        seen_urls: list[str] = []
+
+        def fake_batch_pr_search(url: str, timeout: float = 10.0):
+            seen_urls.append(url)
+            return {
+                "total_count": 1,
+                "items": [
+                    {
+                        "number": 9001,
+                        "title": "[batch] solve erdos.103 cleanly",
+                        "html_url": "https://github.com/lefttosolve2/open-math-agents/pull/9001",
+                        "user": {"login": "bot"},
+                    }
+                ],
+            }
+
+        with mock.patch.object(server_mod, "http_get_json", side_effect=fake_batch_pr_search):
+            r_batch = dispatch_rpc(
+                {
+                    "jsonrpc": "2.0",
+                    "id": 221,
+                    "method": "tools/call",
+                    "params": {
+                        "name": "lts_triage_batch",
+                        "arguments": {
+                            "problem_ids": [" Erdos.101 ", "Erdos.102", "Erdos.103", "Erdos.104", "Erdos.999", "Erdos.101"],
+                        },
+                    },
+                },
+                self.db_path,
+                self.team_dir,
+            )
+        p_batch = json.loads(r_batch["result"]["content"][0]["text"])
+        self.assertEqual(len(seen_urls), 1)
+        parsed_q = urllib.parse.parse_qs(urllib.parse.urlparse(seen_urls[0]).query)["q"][0]
+        self.assertIn('("Erdos.101" OR "Erdos.102" OR "Erdos.103" OR "Erdos.104" OR "Erdos.999")', parsed_q)
+        self.assertTrue(p_batch["pr_check_ok"])
+        self.assertEqual(p_batch["count"], 5)
+        by_id = {item["problem_id"]: item for item in p_batch["items"]}
+        self.assertTrue(by_id["Erdos.101"]["indexed"])
+        self.assertTrue(by_id["Erdos.101"]["safe_to_attempt"])
+        self.assertEqual(by_id["Erdos.101"]["blocked_reasons"], [])
+        self.assertTrue(by_id["Erdos.101"]["has_team_plan"])
+        self.assertEqual(by_id["Erdos.101"]["difficulty"], 40)
+
+        self.assertFalse(by_id["Erdos.102"]["safe_to_attempt"])
+        self.assertEqual(by_id["Erdos.102"]["blocked_reasons"], ["flagged"])
+
+        self.assertFalse(by_id["Erdos.103"]["safe_to_attempt"])
+        self.assertEqual(by_id["Erdos.103"]["blocked_reasons"], ["competing_pr"])
+        self.assertEqual(by_id["Erdos.103"]["competing_prs"][0]["number"], 9001)
+
+        self.assertFalse(by_id["Erdos.104"]["safe_to_attempt"])
+        self.assertEqual(by_id["Erdos.104"]["blocked_reasons"], ["solved_elsewhere"])
+
+        self.assertFalse(by_id["Erdos.999"]["indexed"])
+        self.assertFalse(by_id["Erdos.999"]["safe_to_attempt"])
+        self.assertEqual(by_id["Erdos.999"]["blocked_reasons"], ["unknown_problem"])
+
+        # Single ID query uses "ID" without OR parentheses
+        seen_urls.clear()
+        with mock.patch.object(server_mod, "http_get_json", side_effect=fake_batch_pr_search):
+            dispatch_rpc(
+                {
+                    "jsonrpc": "2.0",
+                    "id": 222,
+                    "method": "tools/call",
+                    "params": {"name": "lts_triage_batch", "arguments": {"problem_ids": ["Erdos.101"]}},
+                },
+                self.db_path,
+                self.team_dir,
+            )
+        single_q = urllib.parse.parse_qs(urllib.parse.urlparse(seen_urls[0]).query)["q"][0]
+        self.assertTrue(single_q.endswith('in:title "Erdos.101"'))
+
+        # check_prs=False skips GitHub query
+        with mock.patch.object(server_mod, "http_get_json", side_effect=AssertionError("must not call GitHub")):
+            r_skip = dispatch_rpc(
+                {
+                    "jsonrpc": "2.0",
+                    "id": 223,
+                    "method": "tools/call",
+                    "params": {"name": "lts_triage_batch", "arguments": {"problem_ids": ["Erdos.101"], "check_prs": False}},
+                },
+                self.db_path,
+                self.team_dir,
+            )
+        p_skip = json.loads(r_skip["result"]["content"][0]["text"])
+        self.assertIsNone(p_skip["pr_check_ok"])
+        self.assertTrue(p_skip["items"][0]["safe_to_attempt"])
+
+        # HTTP 429 handled cleanly and HTTPError closed
+        fp_429 = io.BytesIO(b"rate limit")
+        err_429 = urllib.error.HTTPError("https://api.github.com/search/issues", 429, "Too Many Requests", {}, fp_429)
+        with mock.patch.object(server_mod, "http_get_json", side_effect=err_429):
+            r_429 = dispatch_rpc(
+                {
+                    "jsonrpc": "2.0",
+                    "id": 224,
+                    "method": "tools/call",
+                    "params": {"name": "lts_triage_batch", "arguments": {"problem_ids": ["Erdos.101"]}},
+                },
+                self.db_path,
+                self.team_dir,
+            )
+        p_429 = json.loads(r_429["result"]["content"][0]["text"])
+        self.assertTrue(fp_429.closed)
+        self.assertFalse(p_429["pr_check_ok"])
+        self.assertIn("429", p_429["pr_check_error"])
+
+        # Validation errors: empty, >6, non-list, empty string element
+        for bad_ids in ([], "Erdos.101", [""], [123], [f"P.{i}" for i in range(7)]):
+            r_err = dispatch_rpc(
+                {
+                    "jsonrpc": "2.0",
+                    "id": 225,
+                    "method": "tools/call",
+                    "params": {"name": "lts_triage_batch", "arguments": {"problem_ids": bad_ids}},
+                },
+                self.db_path,
+                self.team_dir,
+            )
+            self.assertTrue(r_err["result"]["isError"], f"expected error for {bad_ids!r}")
+
+        # Role matrix: solver & ops allow lts_triage_batch; reviewer/team/science do not
+        self.assertIn("lts_triage_batch", ROLE_TOOLS["solver"])
+        self.assertIn("lts_triage_batch", ROLE_TOOLS["ops"])
+        for role_name in ("reviewer", "team", "science"):
+            self.assertNotIn("lts_triage_batch", ROLE_TOOLS[role_name])
 
 
 if __name__ == "__main__":

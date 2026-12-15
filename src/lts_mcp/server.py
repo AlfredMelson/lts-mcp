@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import re
 import sys
 import time
 import urllib.error
@@ -23,6 +24,7 @@ from .db import (
     get_problem,
     get_solved_elsewhere,
     http_get_json,
+    http_get_text,
     query_problems_page,
     query_review_candidates,
     refresh_fast,
@@ -117,6 +119,28 @@ TOOLS: list[dict[str, Any]] = [
             "type": "object",
             "required": ["problem_id"],
             "properties": {"problem_id": {"type": "string"}},
+        },
+    },
+    {
+        "name": "lts_triage_batch",
+        "description": "One-shot batch triage for 1-6 candidate problem IDs: reads local SQLite flags/solved-elsewhere/team plans and runs ONE combined GitHub Search Issues query for open competing PRs.",
+        "inputSchema": {
+            "type": "object",
+            "required": ["problem_ids"],
+            "properties": {
+                "problem_ids": {
+                    "type": "array",
+                    "items": {"type": "string"},
+                    "minItems": 1,
+                    "maxItems": 6,
+                    "description": "1 to 6 candidate problem IDs to triage.",
+                },
+                "check_prs": {
+                    "type": "boolean",
+                    "default": True,
+                    "description": "Run one combined GitHub PR search query across all candidate IDs.",
+                },
+            },
         },
     },
     {
@@ -285,11 +309,11 @@ TOOLS: list[dict[str, Any]] = [
 ALL_TOOL_NAMES: frozenset[str] = frozenset(t["name"] for t in TOOLS)
 
 ROLE_TOOLS: dict[str, frozenset[str]] = {
-    "solver": frozenset({"lts_find_problems", "lts_problem_state", "lts_check_competing_prs", "lts_wiki_search", "lts_wiki_unlocks", "lts_submit_preflight", "lts_team_ratchet"}),
+    "solver": frozenset({"lts_find_problems", "lts_problem_state", "lts_triage_batch", "lts_check_competing_prs", "lts_wiki_search", "lts_wiki_unlocks", "lts_submit_preflight", "lts_team_ratchet"}),
     "reviewer": frozenset({"lts_review_next", "lts_problem_state", "lts_wiki_decl", "lts_check_competing_prs", "lts_status"}),
     "team": frozenset({"lts_wiki_frontier", "lts_problem_state", "lts_team_create_plan", "lts_team_status", "lts_team_claim_lemma", "lts_team_post_result", "lts_team_ratchet", "lts_team_export_plan"}),
     "science": frozenset({"lts_science_problems", "lts_status", "lts_team_create_plan", "lts_team_status"}),
-    "ops": frozenset({"lts_status", "lts_sync", "lts_refresh_live", "lts_check_competing_prs"}),
+    "ops": frozenset({"lts_status", "lts_sync", "lts_refresh_live", "lts_triage_batch", "lts_check_competing_prs"}),
 }
 
 
@@ -373,6 +397,105 @@ def _require_int(args: dict[str, Any], key: str) -> int:
         return int(val)
     except (TypeError, ValueError) as exc:
         raise ValueError(f"argument {key} must be an integer") from exc
+
+
+_SAFE_PROBLEM_ID_RE = re.compile(r"^[A-Za-z0-9_.'-]+$")
+_REDUCTION_ID_RE = re.compile(r"\.R\d+$")
+
+
+def _require_str_list(args: dict[str, Any], key: str, max_items: int) -> list[str]:
+    if key not in args or args[key] is None:
+        raise ValueError(f"missing required argument: {key}")
+    raw = args[key]
+    if not isinstance(raw, list):
+        raise ValueError(f"argument {key} must be a list of strings")
+    if len(raw) > 100:
+        raise ValueError(f"argument {key} exceeds maximum input length")
+    seen: set[str] = set()
+    items: list[str] = []
+    for entry in raw:
+        if not isinstance(entry, str) or not entry.strip():
+            raise ValueError(f"argument {key} entries must be non-empty strings")
+        cleaned = entry.strip()
+        if cleaned not in seen:
+            seen.add(cleaned)
+            items.append(cleaned)
+    if not items:
+        raise ValueError(f"argument {key} must be a non-empty list")
+    if len(items) > max_items:
+        raise ValueError(f"argument {key} accepts at most {max_items} unique IDs (got {len(items)})")
+    return items
+
+
+def _safe_int_field(val: Any) -> int:
+    if isinstance(val, bool) or val is None:
+        return 0
+    try:
+        return int(val)
+    except (TypeError, ValueError):
+        return 0
+
+
+def _compute_blocked_reasons(
+    *,
+    local: dict[str, Any] | None,
+    live_item: dict[str, Any] | None = None,
+    live_status: str = "skipped",
+    reported_elsewhere: bool = False,
+) -> list[str]:
+    """Return deterministic list of exact reasons a problem should not be attempted."""
+    reasons: list[str] = []
+    if live_status in ("not_found", "gone"):
+        reasons.append(live_status)
+    state = live_item or local
+    local_pending = bool(local and local.get("pending"))
+    if not state:
+        reasons.append("unknown_problem")
+    else:
+        if state.get("solved"):
+            reasons.append("solved")
+        if state.get("solution") is not None:
+            reasons.append("solution_recorded")
+        if state.get("pending") or local_pending:
+            reasons.append("pending")
+        if state.get("claimed") or state.get("claim") is not None:
+            reasons.append("claimed")
+        if _safe_int_field(state.get("liveAgents") or state.get("live_agents")) > 0:
+            reasons.append("live_agents")
+        if state.get("blocked"):
+            reasons.append("blocked")
+        if state.get("refuted"):
+            reasons.append("refuted")
+    local_flagged = bool(local and local.get("flagged") and not local.get("confirmed"))
+    live_flagged = bool(live_item and live_item.get("flagged") and not live_item.get("confirmed"))
+    if local_flagged or live_flagged:
+        reasons.append("flagged")
+    if (local and local.get("known")) or (live_item and live_item.get("known")):
+        reasons.append("known")
+    if reported_elsewhere:
+        reasons.append("solved_elsewhere")
+    return reasons
+
+
+def _normalize_pr_items(data: dict[str, Any]) -> list[dict[str, Any]]:
+    raw_items = data.get("items") or []
+    prs: list[dict[str, Any]] = []
+    if not isinstance(raw_items, list):
+        return prs
+    for item in raw_items:
+        if not isinstance(item, dict):
+            continue
+        raw_user = item.get("user")
+        user_login = raw_user.get("login") if isinstance(raw_user, dict) else raw_user
+        prs.append(
+            {
+                "number": item.get("number"),
+                "title": item.get("title"),
+                "html_url": item.get("html_url"),
+                "user": user_login,
+            }
+        )
+    return prs
 
 
 def _truncate_text(val: Any, max_len: int) -> str:
@@ -535,28 +658,14 @@ def handle_tool(
                 live_error = str(e)
 
         team = load_plan(pid, team_dir)
-        state = live_item or local
-        # Note: GET /api/problems/<id> omits `pending` (present on the listing endpoint / local index).
-        local_pending = bool(local and local.get("pending"))
         reported_elsewhere = solved_elsewhere_url is not None or bool(local and local.get("solved_elsewhere"))
-        local_blocked = bool(
-            reported_elsewhere
-            or (local and ((local.get("flagged") and not local.get("confirmed")) or local.get("known")))
+        blocked_reasons = _compute_blocked_reasons(
+            local=local,
+            live_item=live_item,
+            live_status=live_status,
+            reported_elsewhere=reported_elsewhere,
         )
-        live_blocked = bool(live_item and ((live_item.get("flagged") and not live_item.get("confirmed")) or live_item.get("known")))
-        state_blocked = bool(
-            not state
-            or state.get("solved")
-            or state.get("solution") is not None
-            or state.get("pending")
-            or local_pending
-            or state.get("claimed")
-            or state.get("claim") is not None
-            or int(state.get("liveAgents") or state.get("live_agents") or 0) > 0
-            or state.get("blocked")
-            or state.get("refuted")
-        )
-        recommend_work = (live_status not in ("not_found", "gone")) and not state_blocked and not local_blocked and not live_blocked
+        recommend_work = len(blocked_reasons) == 0
         include_skeleton = _opt_bool(args, "include_skeleton", False)
         live_view = live_item
         if isinstance(live_item, dict) and not include_skeleton:
@@ -582,10 +691,28 @@ def handle_tool(
                 else None
             ),
             "safe_to_attempt": recommend_work,
+            "blocked_reasons": blocked_reasons,
             "solved_elsewhere": reported_elsewhere,
             "solved_elsewhere_url": solved_elsewhere_url or (local.get("solved_elsewhere_url") if local else "") or None,
             "checked_at": int(time.time()),
         }
+        if include_skeleton:
+            if not _SAFE_PROBLEM_ID_RE.fullmatch(pid) or ".." in pid or pid == ".":
+                out["statement_lean_error"] = f"invalid problem_id for GitHub statement path: {pid!r}"
+            else:
+                folder = "reductions" if _REDUCTION_ID_RE.search(pid) else "statements"
+                lean_path = f"{folder}/{pid}.lean"
+                lean_url = f"https://raw.githubusercontent.com/{repo}/main/{lean_path}"
+                try:
+                    out["statement_lean"] = http_get_text(lean_url, timeout=15.0)
+                    out["statement_lean_path"] = lean_path
+                except urllib.error.HTTPError as e:
+                    try:
+                        out["statement_lean_error"] = str(e)
+                    finally:
+                        e.close()
+                except (urllib.error.URLError, ValueError, OSError) as e:
+                    out["statement_lean_error"] = str(e)
         if live_error is not None:
             out["live_error"] = live_error
         return out
@@ -625,22 +752,7 @@ def handle_tool(
             return {"ok": False, "problem_id": pid, "error": str(e)}
         if not isinstance(data, dict):
             return {"ok": False, "problem_id": pid, "error": "unexpected GitHub API response"}
-        raw_items = data.get("items") or []
-        competing_prs = []
-        if isinstance(raw_items, list):
-            for item in raw_items:
-                if not isinstance(item, dict):
-                    continue
-                raw_user = item.get("user")
-                user_login = raw_user.get("login") if isinstance(raw_user, dict) else raw_user
-                competing_prs.append(
-                    {
-                        "number": item.get("number"),
-                        "title": item.get("title"),
-                        "html_url": item.get("html_url"),
-                        "user": user_login,
-                    }
-                )
+        competing_prs = _normalize_pr_items(data)
         raw_total = data.get("total_count")
         total_count = raw_total if isinstance(raw_total, int) else len(competing_prs)
         return {
@@ -651,6 +763,84 @@ def handle_tool(
             "competing_prs": competing_prs,
             "has_competing_pr": bool(competing_prs or total_count > 0),
         }
+
+    if name == "lts_triage_batch":
+        pids = _require_str_list(args, "problem_ids", max_items=6)
+        check_prs = _opt_bool(args, "check_prs", True)
+        local_by_pid: dict[str, dict[str, Any] | None] = {}
+        elsewhere_by_pid: dict[str, str | None] = {}
+        with closing(connect(db_path)) as conn:
+            for pid in pids:
+                local_by_pid[pid] = get_problem(conn, pid)
+                elsewhere_by_pid[pid] = get_solved_elsewhere(conn, pid)
+
+        pr_check_ok: bool | None = None
+        pr_check_error: str | None = None
+        all_prs: list[dict[str, Any]] = []
+        if check_prs:
+            terms = [p.replace('"', "") for p in pids if p.replace('"', "")]
+            if not terms:
+                pr_check_ok = False
+                pr_check_error = "no searchable problem IDs"
+            else:
+                title_expr = f'"{terms[0]}"' if len(terms) == 1 else "(" + " OR ".join(f'"{t}"' for t in terms) + ")"
+                qs = urllib.parse.urlencode(
+                    {
+                        "q": f"repo:{repo} is:pr is:open base:main in:title {title_expr}",
+                        "per_page": 50,
+                    }
+                )
+                url = f"https://api.github.com/search/issues?{qs}"
+                try:
+                    data = http_get_json(url, timeout=10.0)
+                    if isinstance(data, dict):
+                        all_prs = _normalize_pr_items(data)
+                        pr_check_ok = True
+                    else:
+                        pr_check_ok = False
+                        pr_check_error = "unexpected GitHub API response"
+                except urllib.error.HTTPError as e:
+                    try:
+                        pr_check_ok = False
+                        pr_check_error = str(e)
+                    finally:
+                        e.close()
+                except (urllib.error.URLError, ValueError, OSError) as e:
+                    pr_check_ok = False
+                    pr_check_error = str(e)
+
+        results: list[dict[str, Any]] = []
+        for pid in pids:
+            local = local_by_pid[pid]
+            reported_elsewhere = elsewhere_by_pid[pid] is not None or bool(local and local.get("solved_elsewhere"))
+            blocked_reasons = _compute_blocked_reasons(
+                local=local,
+                reported_elsewhere=reported_elsewhere,
+            )
+            pid_lower = pid.lower()
+            competing_prs = [pr for pr in all_prs if pid_lower in str(pr.get("title") or "").lower()]
+            if competing_prs:
+                blocked_reasons.append("competing_pr")
+            team = load_plan(pid, team_dir)
+            results.append(
+                {
+                    "problem_id": pid,
+                    "indexed": local is not None,
+                    "safe_to_attempt": len(blocked_reasons) == 0,
+                    "blocked_reasons": blocked_reasons,
+                    "competing_prs": competing_prs,
+                    "has_team_plan": team is not None,
+                    "difficulty": local.get("difficulty") if local else None,
+                }
+            )
+        out = {
+            "count": len(results),
+            "pr_check_ok": pr_check_ok,
+            "items": results,
+        }
+        if pr_check_error is not None:
+            out["pr_check_error"] = pr_check_error
+        return out
 
     if name == "lts_science_problems":
         domain = _require_str(args, "domain")

@@ -44,8 +44,9 @@ Point `LTS_TEAM_DIR` to a shared folder (or lightweight Git repo) so multiple te
 | `lts_sync` | Incremental sync of public problem metadata + review flags |
 | `lts_refresh_live` | ~1-second full refresh of solved IDs, live agents (`/api/map`), solved-elsewhere reports (`/api/solved-elsewhere`), and merger ledger (`/api/ledger`) |
 | `lts_find_problems` | Millisecond SQL/FTS5 search (defaults to open, unflagged, unclaimed, unsolved) |
-| `lts_problem_state` | Ground-truth local + live state + `source_ref` / `solved_elsewhere_cmd` + active team plan summary |
+| `lts_problem_state` | Ground-truth local + live state, `blocked_reasons`, `source_ref` / `solved_elsewhere_cmd`, optional `statement_lean` fetch (`include_skeleton=true`), and active team plan summary |
 | `lts_check_competing_prs` | STEP 0 preflight: query GitHub Search Issues API for open PRs referencing `problem_id` |
+| `lts_triage_batch` | One-shot batch triage of 1–6 candidate IDs (local SQLite flags, solved-elsewhere, team plans + 1 combined GitHub PR search query) |
 | `lts_science_problems` | Fetch and filter open science challenges from `/api/physics` or `/api/biology` |
 | `lts_submit_preflight` | Safe submission route (Site Queue / `[batch]`) + lint checklist |
 | `lts_team_create_plan` | Create or merge a multi-head proof plan (`PLAN:` or structured lemmas) |
@@ -61,16 +62,16 @@ Point `LTS_TEAM_DIR` to a shared folder (or lightweight Git repo) so multiple te
 | `lts_review_next` | Reviewer Mode: surface solved, unconfirmed, unflagged problems (highest difficulty first) with live `source_ref` / `lean` enrichment and faithfulness checklist |
 
 ## Focused Role Modes (`--role`)
-Run `lts-mcp` with `--role` (or `LTS_ROLE`) to expose only the tools needed for a specific agent workflow and keep MCP context lean (defaults to `full` for all 19 tools):
+Run `lts-mcp` with `--role` (or `LTS_ROLE`) to expose only the tools needed for a specific agent workflow and keep MCP context lean (defaults to `full` for all 20 tools):
 
 | Role | Enabled Tools | Purpose |
 |---|---|---|
-| `full` *(default)* | All 19 tools | Complete corpus, solver, reviewer, teamwork, science, and ops suite |
-| `solver` | `lts_find_problems`, `lts_problem_state`, `lts_check_competing_prs`, `lts_wiki_search`, `lts_wiki_unlocks`, `lts_submit_preflight`, `lts_team_ratchet` | Single-agent proving, proof ratcheting & lemma reuse |
+| `full` *(default)* | All 20 tools | Complete corpus, solver, reviewer, teamwork, science, and ops suite |
+| `solver` | `lts_find_problems`, `lts_problem_state`, `lts_triage_batch`, `lts_check_competing_prs`, `lts_wiki_search`, `lts_wiki_unlocks`, `lts_submit_preflight`, `lts_team_ratchet` | Single-agent proving, proof ratcheting & lemma reuse |
 | `reviewer` | `lts_review_next`, `lts_problem_state`, `lts_wiki_decl`, `lts_check_competing_prs`, `lts_status` | Auditing solved problems for formalization faithfulness & literature priority |
 | `team` | `lts_wiki_frontier`, `lts_problem_state`, `lts_team_create_plan`, `lts_team_status`, `lts_team_claim_lemma`, `lts_team_post_result`, `lts_team_ratchet`, `lts_team_export_plan` | Multi-head proof decomposition, proof ratcheting & leased lemma coordination |
 | `science` | `lts_science_problems`, `lts_status`, `lts_team_create_plan`, `lts_team_status` | Physics & biology challenge triage + planning |
-| `ops` | `lts_status`, `lts_sync`, `lts_refresh_live`, `lts_check_competing_prs` | Corpus syncing, fast live refresh, and PR/desk monitoring |
+| `ops` | `lts_status`, `lts_sync`, `lts_refresh_live`, `lts_triage_batch`, `lts_check_competing_prs` | Corpus syncing, fast live refresh, and PR/desk monitoring |
 
 Roles are composable via comma-separated names:
 ```bash

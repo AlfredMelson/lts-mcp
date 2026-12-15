@@ -17,6 +17,7 @@ import time
 import urllib.error
 import urllib.parse
 import urllib.request
+import zlib
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing
 from pathlib import Path
@@ -60,6 +61,37 @@ def http_get_json_conditional(
 def http_get_json(url: str, timeout: float = 20.0) -> Any:
     data, _, _ = http_get_json_conditional(url, timeout=timeout)
     return data
+
+
+def http_get_text(url: str, timeout: float = 15.0, max_bytes: int = 65536) -> str:
+    """GET UTF-8 text bounded to max_bytes (supports gzip, truncates cleanly if > max_bytes)."""
+    if max_bytes <= 0:
+        raise ValueError(f"max_bytes must be positive (got {max_bytes})")
+    headers = {
+        "User-Agent": USER_AGENT,
+        "Accept": "text/plain, */*",
+        "Accept-Encoding": "gzip",
+    }
+    req = urllib.request.Request(url, headers=headers)
+    with urllib.request.urlopen(req, timeout=timeout) as resp:
+        raw = resp.read(max_bytes + 1)
+        if resp.headers.get("Content-Encoding", "").lower() == "gzip":
+            try:
+                raw = zlib.decompressobj(16 + zlib.MAX_WBITS).decompress(raw, max_bytes + 1)
+            except zlib.error as exc:
+                raise ValueError(f"invalid gzip stream: {exc}") from exc
+    if len(raw) > max_bytes:
+        raw = raw[:max_bytes]
+        # Avoid splitting a multi-byte UTF-8 sequence at the truncation boundary.
+        cut = len(raw)
+        while cut > 0 and (raw[cut - 1] & 0xC0) == 0x80 and (len(raw) - cut) < 3:
+            cut -= 1
+        if cut > 0 and (raw[cut - 1] & 0xC0) == 0xC0:
+            lead = raw[cut - 1]
+            expected = 2 if (lead & 0xE0) == 0xC0 else 3 if (lead & 0xF0) == 0xE0 else 4 if (lead & 0xF8) == 0xF0 else 1
+            if (len(raw) - (cut - 1)) < expected:
+                raw = raw[: cut - 1]
+    return raw.decode("utf-8", "replace")
 
 
 def connect(db_path: Path = DEFAULT_DB) -> sqlite3.Connection:
