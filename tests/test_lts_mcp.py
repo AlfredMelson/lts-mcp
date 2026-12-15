@@ -898,7 +898,7 @@ The lemma below is prose, not a subgoal.
             raw.commit()
 
         with closing(connect(self.db_path)) as conn:
-            self.assertEqual(conn.execute("PRAGMA user_version").fetchone()[0], 2)
+            self.assertEqual(conn.execute("PRAGMA user_version").fetchone()[0], db_mod.SCHEMA_VERSION)
             cols = {row[1] for row in conn.execute("PRAGMA table_info(problems)").fetchall()}
             self.assertIn("solved_elsewhere", cols)
             self.assertIn("solved_elsewhere_url", cols)

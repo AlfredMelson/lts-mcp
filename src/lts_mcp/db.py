@@ -26,7 +26,7 @@ DEFAULT_SITE = os.environ.get("LTS_SITE", "https://lefttosolve.com").rstrip("/")
 DEFAULT_REPO = os.environ.get("LTS_REPO", "lefttosolve2/open-math-agents")
 DEFAULT_DB = Path(os.environ.get("LTS_DB", Path.home() / ".cache" / "lts-mcp" / "corpus.sqlite"))
 USER_AGENT = "lts-mcp/0.1.0 (+https://github.com/hawktalktech/lts-mcp)"
-SCHEMA_VERSION = 2
+SCHEMA_VERSION = 3
 
 
 def http_get_json_conditional(
@@ -81,6 +81,11 @@ def init_schema(conn: sqlite3.Connection) -> None:
         CREATE TABLE IF NOT EXISTS meta (
             key TEXT PRIMARY KEY,
             value TEXT NOT NULL
+        );
+
+        CREATE TABLE IF NOT EXISTS solved_elsewhere_reports (
+            id TEXT PRIMARY KEY,
+            url TEXT NOT NULL DEFAULT ''
         );
 
         CREATE TABLE IF NOT EXISTS problems (
@@ -345,11 +350,16 @@ def apply_solved_elsewhere(
                 url = ""
             rows.append((url, pid))
 
+    conn.execute("DELETE FROM solved_elsewhere_reports")
     conn.execute(
         "UPDATE problems SET solved_elsewhere = 0, solved_elsewhere_url = '' "
         "WHERE solved_elsewhere != 0 OR solved_elsewhere_url != ''"
     )
     if rows:
+        conn.executemany(
+            "INSERT OR REPLACE INTO solved_elsewhere_reports(id, url) VALUES (?, ?)",
+            [(pid, url) for url, pid in rows],
+        )
         conn.executemany(
             "UPDATE problems SET solved_elsewhere = 1, solved_elsewhere_url = ? WHERE id = ?",
             rows,
@@ -698,6 +708,12 @@ def query_problems(
 def get_problem(conn: sqlite3.Connection, problem_id: str) -> dict[str, Any] | None:
     row = conn.execute("SELECT * FROM problems WHERE id = ?", (problem_id,)).fetchone()
     return row_to_dict(row) if row else None
+
+
+def get_solved_elsewhere(conn: sqlite3.Connection, problem_id: str) -> str | None:
+    """Return the reported literature URL if problem_id is in solved_elsewhere_reports, else None."""
+    row = conn.execute("SELECT url FROM solved_elsewhere_reports WHERE id = ?", (problem_id,)).fetchone()
+    return str(row["url"]) if row is not None else None
 
 
 def row_to_dict(row: sqlite3.Row) -> dict[str, Any]:

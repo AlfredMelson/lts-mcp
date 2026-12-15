@@ -18,6 +18,7 @@ from .db import (
     DEFAULT_SITE,
     connect,
     get_problem,
+    get_solved_elsewhere,
     http_get_json,
     query_problems,
     refresh_fast,
@@ -308,6 +309,7 @@ def handle_tool(
         pid = _require_str(args, "problem_id")
         with closing(connect(db_path)) as conn:
             local = get_problem(conn, pid)
+            solved_elsewhere_url = get_solved_elsewhere(conn, pid)
         live_item: dict[str, Any] | None = None
         live_status = "skipped"
         live_error: str | None = None
@@ -342,13 +344,10 @@ def handle_tool(
         state = live_item or local
         # Note: GET /api/problems/<id> omits `pending` (present on the listing endpoint / local index).
         local_pending = bool(local and local.get("pending"))
+        reported_elsewhere = solved_elsewhere_url is not None or bool(local and local.get("solved_elsewhere"))
         local_blocked = bool(
-            local
-            and (
-                (local.get("flagged") and not local.get("confirmed"))
-                or local.get("known")
-                or local.get("solved_elsewhere")
-            )
+            reported_elsewhere
+            or (local and ((local.get("flagged") and not local.get("confirmed")) or local.get("known")))
         )
         live_blocked = bool(live_item and ((live_item.get("flagged") and not live_item.get("confirmed")) or live_item.get("known")))
         state_blocked = bool(
@@ -389,6 +388,8 @@ def handle_tool(
                 else None
             ),
             "safe_to_attempt": recommend_work,
+            "solved_elsewhere": reported_elsewhere,
+            "solved_elsewhere_url": solved_elsewhere_url or (local.get("solved_elsewhere_url") if local else "") or None,
             "checked_at": int(time.time()),
         }
         if live_error is not None:
