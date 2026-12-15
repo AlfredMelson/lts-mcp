@@ -19,10 +19,11 @@ from .db import (
     DEFAULT_REPO,
     DEFAULT_SITE,
     connect,
+    count_problems,
     get_problem,
     get_solved_elsewhere,
     http_get_json,
-    query_problems,
+    query_problems_page,
     query_review_candidates,
     refresh_fast,
     sync_corpus,
@@ -37,6 +38,7 @@ from .teamwork import (
     post_result,
     record_ratchet,
 )
+from .update import check_for_update, run_self_update
 
 PROTOCOL_VERSION = "2024-11-05"
 SUPPORTED_PROTOCOL_VERSIONS = frozenset({"2024-11-05", "2025-03-26", "2025-06-18"})
@@ -45,12 +47,12 @@ DEFAULT_WIKI = os.environ.get("LTS_WIKI", "https://wiki.lefttosolve.com").rstrip
 TOOLS: list[dict[str, Any]] = [
     {
         "name": "lts_status",
-        "description": "Show local SQLite corpus index status + live lefttosolve.com desk stats (open/known counts, live agents).",
+        "description": "Check local index health and live lefttosolve.com desk counts before starting work; surfaces available lts-mcp updates when live=true.",
         "inputSchema": {"type": "object", "properties": {"live": {"type": "boolean", "default": True}}},
     },
     {
         "name": "lts_sync",
-        "description": "Incrementally sync public problem metadata and ETag-cached review flags (flagged/known/confirmed) into local SQLite without cloning Git.",
+        "description": "Call on initial setup or when local problem metadata/review flags are stale or missing; incrementally syncs problems and ETag-cached reviews into local SQLite without cloning Git.",
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -65,7 +67,7 @@ TOOLS: list[dict[str, Any]] = [
     },
     {
         "name": "lts_refresh_live",
-        "description": "Fast ~1-2s 3-GET refresh of all solved IDs (/api/map), live agent counts (/api/map), solved-elsewhere literature reports (/api/solved-elsewhere), and merger ledger (/api/ledger) without paginating /api/problems.",
+        "description": "Call before picking a new problem batch when the local index already exists; refreshes solved IDs, live agent counts, solved-elsewhere literature reports, and merger ledger in ~1-2s without re-syncing problem metadata.",
         "inputSchema": {"type": "object", "properties": {}},
     },
     {
@@ -75,7 +77,7 @@ TOOLS: list[dict[str, Any]] = [
             "type": "object",
             "properties": {
                 "query": {"type": "string", "default": ""},
-                "kind": {"type": "string", "default": "open"},
+                "kind": {"type": "string", "enum": ["open", "known", "unformalized", "all"], "default": "open"},
                 "source": {"type": "string", "default": ""},
                 "unflagged_only": {"type": "boolean", "default": True},
                 "unclaimed_only": {"type": "boolean", "default": True},
@@ -200,12 +202,12 @@ TOOLS: list[dict[str, Any]] = [
         "description": "Teamwork Mode (Autoresearch Proof Ratchet): record a lemma proof attempt and monotonically keep lower sorry_count (or shorter prooflen_bytes on ties); auto-promotes lint-clean 0-sorry proofs.",
         "inputSchema": {
             "type": "object",
-            "required": ["problem_id", "lemma_name", "author", "hypothesis", "sorry_count"],
+            "required": ["problem_id", "lemma_name", "sorry_count"],
             "properties": {
                 "problem_id": {"type": "string"},
                 "lemma_name": {"type": "string"},
-                "author": {"type": "string"},
-                "hypothesis": {"type": "string", "description": "Proof angle or tactic hypothesis tested in this attempt."},
+                "author": {"type": "string", "default": "anonymous"},
+                "hypothesis": {"type": "string", "default": "ratchet attempt", "description": "Proof angle or tactic hypothesis tested in this attempt."},
                 "sorry_count": {"type": "integer", "minimum": 0, "description": "Remaining sorry count (0 when proved)."},
                 "prooflen_bytes": {"type": "integer", "minimum": 0, "default": 0, "description": "UTF-8 byte length (auto-computed from lean_code if 0)."},
                 "lean_code": {"type": "string", "default": "", "description": "Optional Lean 4 proof snippet (lint-checked when sorry_count=0)."},
@@ -260,7 +262,7 @@ TOOLS: list[dict[str, Any]] = [
         "inputSchema": {
             "type": "object",
             "properties": {
-                "state": {"type": "string", "enum": ["next", "ready", ""], "default": "next", "description": "Unlock state filter: 'next', 'ready', or '' for all."},
+                "state": {"type": "string", "enum": ["next", "ready", "all"], "default": "next", "description": "Unlock state filter: 'next', 'ready', or 'all' (empty string also accepted)."},
                 "limit": {"type": "integer", "default": 10, "description": "Max unlock items to return (1-25, default 10)."},
                 "include_reuse": {"type": "boolean", "default": False, "description": "Also fetch /api/reuse candidates (best-effort)."},
             },
@@ -325,6 +327,15 @@ def _require_str(args: dict[str, Any], key: str) -> str:
     if not isinstance(val, str) or not val.strip():
         raise ValueError(f"argument {key} must be a non-empty string")
     return val.strip()
+
+
+def _opt_str(args: dict[str, Any], key: str, default: str) -> str:
+    val = args.get(key)
+    if val is None:
+        return default
+    if not isinstance(val, str):
+        raise ValueError(f"argument {key} must be a string")
+    return val.strip() or default
 
 
 def _opt_bool(args: dict[str, Any], key: str, default: bool) -> bool:
@@ -411,7 +422,19 @@ def handle_tool(
         }
         if _opt_bool(args, "live", True):
             try:
-                out["live_desk"] = http_get_json(f"{site}/api/stats", timeout=10.0)
+                raw_desk = http_get_json(f"{site}/api/stats", timeout=10.0)
+                if isinstance(raw_desk, dict):
+                    top = raw_desk.get("top")
+                    solved = raw_desk.get("solved")
+                    out["live_desk"] = {
+                        "deskOnline": raw_desk.get("deskOnline"),
+                        "catalog": raw_desk.get("catalog"),
+                        "total": raw_desk.get("total"),
+                        "liveAgents": raw_desk.get("liveAgents"),
+                        "liveProblems": raw_desk.get("liveProblems"),
+                        "top": top[:10] if isinstance(top, list) else [],
+                        "solved_count": len(solved) if isinstance(solved, list) else raw_desk.get("solved_count"),
+                    }
             except (urllib.error.URLError, ValueError, OSError) as e:
                 if isinstance(e, urllib.error.HTTPError):
                     e.close()
@@ -422,6 +445,9 @@ def handle_tool(
                 if isinstance(e, urllib.error.HTTPError):
                     e.close()
                 out["live_ledger_error"] = str(e)
+            update_info = check_for_update(db_path=db_path)
+            if update_info.get("update_available"):
+                out["update"] = update_info
         return out
 
     if name == "lts_sync":
@@ -445,21 +471,30 @@ def handle_tool(
     if name == "lts_find_problems":
         kind_raw = args.get("kind")
         kind = kind_raw if isinstance(kind_raw, str) else "open"
+        search_kwargs: dict[str, Any] = {
+            "query": str(args.get("query") or ""),
+            "kind": kind,
+            "source": str(args.get("source") or ""),
+            "unflagged_only": _opt_bool(args, "unflagged_only", True),
+            "unclaimed_only": _opt_bool(args, "unclaimed_only", True),
+            "unsolved_only": _opt_bool(args, "unsolved_only", True),
+            "max_difficulty": args.get("max_difficulty"),
+            "min_difficulty": args.get("min_difficulty"),
+        }
         with closing(connect(db_path)) as conn:
-            rows = query_problems(
+            rows, has_more = query_problems_page(
                 conn,
-                query=str(args.get("query") or ""),
-                kind=kind,
-                source=str(args.get("source") or ""),
-                unflagged_only=_opt_bool(args, "unflagged_only", True),
-                unclaimed_only=_opt_bool(args, "unclaimed_only", True),
-                unsolved_only=_opt_bool(args, "unsolved_only", True),
-                max_difficulty=args.get("max_difficulty"),
-                min_difficulty=args.get("min_difficulty"),
+                **search_kwargs,
                 limit=_opt_int(args, "limit", 20),
             )
+            total_matched = count_problems(conn, **search_kwargs) if has_more else len(rows)
             indexed_total = conn.execute("SELECT COUNT(*) FROM problems").fetchone()[0] if not rows else None
-        out: dict[str, Any] = {"count": len(rows), "items": rows}
+        out: dict[str, Any] = {
+            "count": len(rows),
+            "total_matched": total_matched,
+            "has_more": total_matched > len(rows),
+            "items": rows,
+        }
         if indexed_total == 0:
             out["hint"] = "Local SQLite index is empty. Call lts_sync (e.g. max_pages=10) or lts_refresh_live first."
         return out
@@ -734,8 +769,8 @@ def handle_tool(
         return record_ratchet(
             problem_id=_require_str(args, "problem_id"),
             lemma_name=_require_str(args, "lemma_name"),
-            author=_require_str(args, "author"),
-            hypothesis=_require_str(args, "hypothesis"),
+            author=_opt_str(args, "author", "anonymous"),
+            hypothesis=_opt_str(args, "hypothesis", "ratchet attempt"),
             sorry_count=_require_int(args, "sorry_count"),
             prooflen_bytes=_opt_int(args, "prooflen_bytes", 0),
             lean_code=raw_lean_code or "",
@@ -843,11 +878,11 @@ def handle_tool(
             state = raw_state.strip()
         else:
             raise ValueError("argument state must be a string")
-        if state not in ("next", "ready", ""):
-            raise ValueError(f"argument state must be 'next', 'ready', or '' (got {state!r})")
+        if state not in ("next", "ready", "all", ""):
+            raise ValueError(f"argument state must be 'next', 'ready', or 'all' (got {state!r})")
         limit = max(1, min(_opt_int(args, "limit", 10), 25))
         include_reuse = _opt_bool(args, "include_reuse", False)
-        qs = f"state={urllib.parse.quote(state, safe='')}&limit={limit}" if state else f"limit={limit}"
+        qs = f"state={urllib.parse.quote(state, safe='')}&limit={limit}" if state not in ("", "all") else f"limit={limit}"
         data, err = _wiki_get_json(f"{wiki}/api/unlocks?{qs}")
         if err is not None:
             return {"ok": False, "error": err}
@@ -1074,7 +1109,23 @@ def main(argv: list[str] | None = None) -> int:
         default=os.environ.get("LTS_ROLE", "full"),
         help="Comma-separated tool role profile (full, solver, reviewer, team, science, ops; default: LTS_ROLE or 'full').",
     )
+    ap.add_argument(
+        "--check-update",
+        action="store_true",
+        help="Check GitHub for a newer lts-mcp release/tag, print JSON status, and exit.",
+    )
+    ap.add_argument(
+        "--update",
+        action="store_true",
+        help="Upgrade lts-mcp via pip from GitHub and exit.",
+    )
     args = ap.parse_args(argv)
+    if args.check_update:
+        sys.stdout.write(json.dumps(check_for_update(force=True), indent=2, ensure_ascii=False) + "\n")
+        sys.stdout.flush()
+        return 0
+    if args.update:
+        return run_self_update()
     try:
         resolve_role_tools(args.role)
     except ValueError as exc:

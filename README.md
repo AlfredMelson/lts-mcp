@@ -15,6 +15,13 @@ lts-index --max-pages 10   # syncs 2,000 problems + review flags into ~/.cache/l
 lts-mcp                    # starts stdio JSON-RPC 2.0 MCP server
 ```
 
+### Updates
+`lts_status` (`live=true`) performs a 24-hour-cached GitHub release/tag check and surfaces an `update` notice only when a newer version is available. You can also check or upgrade manually from the CLI:
+```bash
+lts-mcp --check-update     # check GitHub for a newer release/tag and print JSON status
+lts-mcp --update           # run pip install --user --upgrade from GitHub
+```
+
 ### MCP Client Config (Claude Code / Antigravity / Cursor / OpenCode)
 ```json
 {

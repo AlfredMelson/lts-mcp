@@ -808,9 +808,9 @@ def post_result(
 def record_ratchet(
     problem_id: str,
     lemma_name: str,
-    author: str,
-    hypothesis: str,
-    sorry_count: int,
+    author: str = "anonymous",
+    hypothesis: str = "ratchet attempt",
+    sorry_count: int | None = None,
     prooflen_bytes: int = 0,
     lean_code: str = "",
     team_dir: Path = DEFAULT_TEAM_DIR,
@@ -818,11 +818,11 @@ def record_ratchet(
     """Autoresearch Proof Ratchet: keep strict lemma progress, discard regressions, auto-promote 0-sorry proofs."""
     problem_id = problem_id.strip()
     lemma_name = lemma_name.strip()
-    author = author.strip()
-    hypothesis = hypothesis.strip()
-    if not problem_id or not lemma_name or not author or not hypothesis:
-        return {"ok": False, "error": "problem_id, lemma_name, author, and hypothesis must be non-empty"}
-    if isinstance(sorry_count, bool) or isinstance(prooflen_bytes, bool):
+    author = (author or "").strip() or "anonymous"
+    hypothesis = (hypothesis or "").strip() or "ratchet attempt"
+    if not problem_id or not lemma_name:
+        return {"ok": False, "error": "problem_id and lemma_name must be non-empty"}
+    if sorry_count is None or isinstance(sorry_count, bool) or isinstance(prooflen_bytes, bool):
         return {"ok": False, "error": "sorry_count and prooflen_bytes must be non-negative integers"}
     try:
         sorry_count = int(sorry_count)

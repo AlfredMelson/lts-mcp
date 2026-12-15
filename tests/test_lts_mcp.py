@@ -19,6 +19,8 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 
 import lts_mcp.db as db_mod
 import lts_mcp.server as server_mod
+import lts_mcp.update as update_mod
+from lts_mcp import __version__
 from lts_mcp.db import (
     apply_live_map,
     apply_review_maps,
@@ -45,6 +47,7 @@ from lts_mcp.teamwork import (
     render_markdown,
     save_plan,
 )
+from lts_mcp.update import check_for_update, parse_version, run_self_update
 
 
 class LtsMcpTests(unittest.TestCase):
@@ -1065,7 +1068,14 @@ The lemma below is prose, not a subgoal.
                 return {"latest_merge": "2026-12-15T19:30:00Z", "count": 9, "kinds": {"proof": 8, "disproof": 1}}
             raise AssertionError(f"unexpected URL {url}")
 
-        with mock.patch.object(server_mod, "http_get_json", side_effect=fake_status_get):
+        with (
+            mock.patch.object(server_mod, "http_get_json", side_effect=fake_status_get),
+            mock.patch.object(
+                server_mod,
+                "check_for_update",
+                return_value={"current": __version__, "latest": __version__, "update_available": False},
+            ),
+        ):
             r_status = dispatch_rpc(
                 {"jsonrpc": "2.0", "id": 60, "method": "tools/call", "params": {"name": "lts_status", "arguments": {"live": True}}},
                 self.db_path,
@@ -1076,6 +1086,7 @@ The lemma below is prose, not a subgoal.
             self.assertEqual(p_status["live_ledger"]["count"], 9)
             self.assertEqual(p_status["live_ledger"]["latest_merge"], "2026-12-15T19:30:00Z")
             self.assertEqual(p_status["live_ledger"]["kinds"], {"proof": 8, "disproof": 1})
+            self.assertNotIn("update", p_status)
 
         # HTTPError on /api/ledger is closed cleanly without breaking live_desk
         ledger_fp = io.BytesIO(b"bad gateway")
@@ -1088,7 +1099,14 @@ The lemma below is prose, not a subgoal.
                 raise ledger_err
             raise AssertionError(f"unexpected URL {url}")
 
-        with mock.patch.object(server_mod, "http_get_json", side_effect=fake_ledger_err):
+        with (
+            mock.patch.object(server_mod, "http_get_json", side_effect=fake_ledger_err),
+            mock.patch.object(
+                server_mod,
+                "check_for_update",
+                return_value={"current": __version__, "latest": None, "update_available": False, "checked": False},
+            ),
+        ):
             r_err = dispatch_rpc(
                 {"jsonrpc": "2.0", "id": 61, "method": "tools/call", "params": {"name": "lts_status", "arguments": {"live": True}}},
                 self.db_path,
@@ -1855,6 +1873,288 @@ The lemma below is prose, not a subgoal.
         self.assertIn("DONE: board #1 aux_bound", exp["lts_done_posts"][0])
         self.assertIn(clean_code, exp["assembled_lean"])
         self.assertIn("-- uses board #1 aux_bound · by @agent-1", exp["assembled_lean"])
+
+    def test_lts_status_sanitizes_solved_array_and_update_notice(self):
+        giant_stats = {
+            "deskOnline": True,
+            "catalog": 60500,
+            "total": 60500,
+            "liveAgents": 7,
+            "liveProblems": 3,
+            "top": [{"id": f"Top.{i}", "agents": i + 1} for i in range(15)],
+            "solved": [f"Solved.{i}" for i in range(500)],
+            "extra_bloat": "should be stripped",
+        }
+
+        def fake_get(url: str, timeout: float = 10.0):
+            if url.endswith("/api/stats"):
+                return giant_stats
+            if url.endswith("/api/ledger"):
+                return {"count": 10}
+            raise AssertionError(f"unexpected URL {url}")
+
+        with (
+            mock.patch.object(server_mod, "http_get_json", side_effect=fake_get),
+            mock.patch.object(
+                server_mod,
+                "check_for_update",
+                return_value={"current": __version__, "latest": __version__, "update_available": False},
+            ),
+        ):
+            r_no_upd = dispatch_rpc(
+                {"jsonrpc": "2.0", "id": 130, "method": "tools/call", "params": {"name": "lts_status", "arguments": {"live": True}}},
+                self.db_path,
+                self.team_dir,
+            )
+        p_no_upd = json.loads(r_no_upd["result"]["content"][0]["text"])
+        desk = p_no_upd["live_desk"]
+        self.assertNotIn("solved", desk)
+        self.assertNotIn("extra_bloat", desk)
+        self.assertEqual(desk["solved_count"], 500)
+        self.assertEqual(len(desk["top"]), 10)
+        self.assertEqual(desk["catalog"], 60500)
+        self.assertEqual(desk["liveProblems"], 3)
+        self.assertNotIn("update", p_no_upd)
+
+        with (
+            mock.patch.object(server_mod, "http_get_json", side_effect=fake_get),
+            mock.patch.object(
+                server_mod,
+                "check_for_update",
+                return_value={
+                    "current": __version__,
+                    "latest": "v9.9.9",
+                    "update_available": True,
+                    "upgrade_cmd": "pip install --upgrade git+https://github.com/hawktalktech/lts-mcp.git",
+                    "checked_at": 1700000000,
+                },
+            ),
+        ):
+            r_upd = dispatch_rpc(
+                {"jsonrpc": "2.0", "id": 131, "method": "tools/call", "params": {"name": "lts_status", "arguments": {"live": True}}},
+                self.db_path,
+                self.team_dir,
+            )
+        p_upd = json.loads(r_upd["result"]["content"][0]["text"])
+        self.assertIn("update", p_upd)
+        self.assertTrue(p_upd["update"]["update_available"])
+        self.assertEqual(p_upd["update"]["latest"], "v9.9.9")
+
+    def test_lts_find_problems_has_more_and_schema(self):
+        tools_by_name = {t["name"]: t for t in TOOLS}
+        kind_schema = tools_by_name["lts_find_problems"]["inputSchema"]["properties"]["kind"]
+        self.assertEqual(kind_schema["enum"], ["open", "known", "unformalized", "all"])
+
+        items = [
+            {"id": f"Open.{i}", "title": f"Prime gap bound {i}", "kind": "open", "difficulty": i * 5}
+            for i in range(1, 6)
+        ] + [
+            {"id": "Other.1", "title": "Graph coloring lemma", "kind": "open", "difficulty": 10},
+        ]
+        with closing(connect(self.db_path)) as conn:
+            upsert_problems(conn, items)
+
+        r_more = dispatch_rpc(
+            {"jsonrpc": "2.0", "id": 132, "method": "tools/call", "params": {"name": "lts_find_problems", "arguments": {"limit": 3}}},
+            self.db_path,
+            self.team_dir,
+        )
+        p_more = json.loads(r_more["result"]["content"][0]["text"])
+        self.assertEqual(p_more["count"], 3)
+        self.assertEqual(p_more["total_matched"], 6)
+        self.assertTrue(p_more["has_more"])
+
+        r_exact = dispatch_rpc(
+            {"jsonrpc": "2.0", "id": 133, "method": "tools/call", "params": {"name": "lts_find_problems", "arguments": {"limit": 6}}},
+            self.db_path,
+            self.team_dir,
+        )
+        p_exact = json.loads(r_exact["result"]["content"][0]["text"])
+        self.assertEqual(p_exact["count"], 6)
+        self.assertEqual(p_exact["total_matched"], 6)
+        self.assertFalse(p_exact["has_more"])
+
+        r_fts = dispatch_rpc(
+            {
+                "jsonrpc": "2.0",
+                "id": 134,
+                "method": "tools/call",
+                "params": {"name": "lts_find_problems", "arguments": {"query": "Prime gap", "limit": 2}},
+            },
+            self.db_path,
+            self.team_dir,
+        )
+        p_fts = json.loads(r_fts["result"]["content"][0]["text"])
+        self.assertEqual(p_fts["count"], 2)
+        self.assertEqual(p_fts["total_matched"], 5)
+        self.assertTrue(p_fts["has_more"])
+
+    def test_lts_wiki_unlocks_state_all(self):
+        tools_by_name = {t["name"]: t for t in TOOLS}
+        state_schema = tools_by_name["lts_wiki_unlocks"]["inputSchema"]["properties"]["state"]
+        self.assertEqual(state_schema["enum"], ["next", "ready", "all"])
+
+        seen: list[str] = []
+
+        def fake_wiki(url: str, timeout: float = 10.0):
+            seen.append(url)
+            return {"items": [{"problemId": "Erdos.1", "title": "Sample", "node": "L1", "nodeDeclId": 10}]}
+
+        with mock.patch.object(server_mod, "http_get_json", side_effect=fake_wiki):
+            rpc = dispatch_rpc(
+                {
+                    "jsonrpc": "2.0",
+                    "id": 135,
+                    "method": "tools/call",
+                    "params": {"name": "lts_wiki_unlocks", "arguments": {"state": "all", "limit": 5}},
+                },
+                self.db_path,
+                self.team_dir,
+            )
+        payload = json.loads(rpc["result"]["content"][0]["text"])
+        self.assertTrue(payload["ok"])
+        self.assertEqual(payload["state"], "all")
+        self.assertEqual(payload["count"], 1)
+        self.assertTrue(seen[0].endswith("/api/unlocks?limit=5"))
+
+    def test_lts_team_ratchet_defaults_author_and_hypothesis(self):
+        tools_by_name = {t["name"]: t for t in TOOLS}
+        ratchet_schema = tools_by_name["lts_team_ratchet"]["inputSchema"]
+        self.assertEqual(ratchet_schema["required"], ["problem_id", "lemma_name", "sorry_count"])
+        self.assertEqual(ratchet_schema["properties"]["author"]["default"], "anonymous")
+        self.assertEqual(ratchet_schema["properties"]["hypothesis"]["default"], "ratchet attempt")
+
+        create_or_merge_plan(
+            "Erdos.RatchetDefaults",
+            "defaults test",
+            lemmas=[{"name": "aux_one", "statement": "(n : ℕ) : n = n"}],
+            author="lead",
+            team_dir=self.team_dir,
+        )
+        rpc = dispatch_rpc(
+            {
+                "jsonrpc": "2.0",
+                "id": 136,
+                "method": "tools/call",
+                "params": {
+                    "name": "lts_team_ratchet",
+                    "arguments": {
+                        "problem_id": "Erdos.RatchetDefaults",
+                        "lemma_name": "aux_one",
+                        "sorry_count": 2,
+                    },
+                },
+            },
+            self.db_path,
+            self.team_dir,
+        )
+        r1 = json.loads(rpc["result"]["content"][0]["text"])
+        self.assertTrue(r1["ok"])
+        self.assertEqual(r1["decision"], "keep")
+        plan = load_plan("Erdos.RatchetDefaults", self.team_dir)
+        self.assertEqual(plan["lemmas"][0]["ratchet_log"][0]["author"], "anonymous")
+        self.assertEqual(plan["lemmas"][0]["ratchet_log"][0]["hypothesis"], "ratchet attempt")
+
+        r2 = record_ratchet(
+            "Erdos.RatchetDefaults",
+            "aux_one",
+            sorry_count=0,
+            lean_code="lemma aux_one (n : ℕ) : n = n := rfl",
+            team_dir=self.team_dir,
+        )
+        self.assertTrue(r2["ok"])
+        self.assertTrue(r2["promoted_to_proved"])
+        plan_done = load_plan("Erdos.RatchetDefaults", self.team_dir)
+        self.assertEqual(plan_done["lemmas"][0]["proved_by"], "anonymous")
+
+    def test_update_check_and_cli_flags(self):
+        self.assertEqual(parse_version("0.1.0"), (0, 1, 0))
+        self.assertEqual(parse_version("v0.2.1"), (0, 2, 1))
+        self.assertEqual(parse_version("v1.2.3-rc1"), (1, 2, 3))
+        self.assertEqual(parse_version(""), ())
+        self.assertEqual(parse_version("invalid"), ())
+
+        calls: list[str] = []
+
+        def fake_newer(url: str, timeout: float = 5.0):
+            calls.append(url)
+            return {"tag_name": "v9.9.9"}
+
+        with mock.patch.object(update_mod, "http_get_json", side_effect=fake_newer):
+            res_new = check_for_update(db_path=self.db_path, repo="hawktalktech/lts-mcp")
+        self.assertTrue(res_new["update_available"])
+        self.assertEqual(res_new["current"], __version__)
+        self.assertEqual(res_new["latest"], "v9.9.9")
+        self.assertIn("hawktalktech/lts-mcp.git", res_new["upgrade_cmd"])
+        self.assertEqual(len(calls), 1)
+
+        # Cached within 24h: does not hit http_get_json again
+        with mock.patch.object(update_mod, "http_get_json", side_effect=AssertionError("should use cache")):
+            res_cached = check_for_update(db_path=self.db_path, repo="hawktalktech/lts-mcp")
+        self.assertEqual(res_cached, res_new)
+
+        # force=True bypasses cache; same tag -> update_available=False
+        with mock.patch.object(update_mod, "http_get_json", return_value={"tag_name": f"v{__version__}"}):
+            res_same = check_for_update(db_path=self.db_path, repo="hawktalktech/lts-mcp", force=True)
+        self.assertFalse(res_same["update_available"])
+        self.assertEqual(res_same["latest"], f"v{__version__}")
+
+        # 404 on releases/latest falls back to tags?per_page=1 and closes HTTPError
+        rel_fp = io.BytesIO(b"not found")
+        rel_404 = urllib.error.HTTPError("https://api.github.com/repos/x/y/releases/latest", 404, "Not Found", {}, rel_fp)
+
+        def fake_tag_fallback(url: str, timeout: float = 5.0):
+            if url.endswith("/releases/latest"):
+                raise rel_404
+            if url.endswith("/tags?per_page=1"):
+                return [{"name": "v2.0.0"}]
+            raise AssertionError(f"unexpected URL {url}")
+
+        with mock.patch.object(update_mod, "http_get_json", side_effect=fake_tag_fallback):
+            res_tag = check_for_update(db_path=self.db_path, repo="hawktalktech/lts-mcp", force=True)
+        self.assertTrue(rel_fp.closed)
+        self.assertTrue(res_tag["update_available"])
+        self.assertEqual(res_tag["latest"], "v2.0.0")
+
+        # Offline / 403 fails silently with checked=False
+        err_fp = io.BytesIO(b"rate limited")
+        err_403 = urllib.error.HTTPError("https://api.github.com/repos/x/y/releases/latest", 403, "Forbidden", {}, err_fp)
+        with mock.patch.object(update_mod, "http_get_json", side_effect=err_403):
+            res_err = check_for_update(db_path=self.db_path, repo="hawktalktech/lts-mcp", force=True)
+        self.assertTrue(err_fp.closed)
+        self.assertEqual(
+            res_err,
+            {"current": __version__, "latest": None, "update_available": False, "checked": False},
+        )
+
+        # Offline URLError fails silently
+        with mock.patch.object(update_mod, "http_get_json", side_effect=urllib.error.URLError("offline")):
+            res_offline = check_for_update(db_path=self.db_path, repo="hawktalktech/lts-mcp", force=True)
+        self.assertEqual(
+            res_offline,
+            {"current": __version__, "latest": None, "update_available": False, "checked": False},
+        )
+
+        # CLI flags --check-update and --update
+        stdout_buf = io.StringIO()
+        with (
+            mock.patch.object(
+                server_mod,
+                "check_for_update",
+                return_value={"current": __version__, "latest": "v0.2.0", "update_available": True},
+            ),
+            mock.patch("sys.stdout", stdout_buf),
+        ):
+            rc = server_mod.main(["--check-update"])
+        self.assertEqual(rc, 0)
+        cli_json = json.loads(stdout_buf.getvalue())
+        self.assertTrue(cli_json["update_available"])
+
+        with mock.patch.object(update_mod.subprocess, "run", return_value=mock.Mock(returncode=0)) as run_mock:
+            rc_upd = server_mod.main(["--update"])
+        self.assertEqual(rc_upd, 0)
+        self.assertIn("--upgrade", run_mock.call_args[0][0])
+        self.assertIn("--user", run_mock.call_args[0][0])
 
 
 if __name__ == "__main__":

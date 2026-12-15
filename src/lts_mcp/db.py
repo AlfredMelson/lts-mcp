@@ -618,9 +618,7 @@ def _fts_match_query(raw: str) -> str:
     return " ".join('"' + tok.replace('"', '""') + '"' for tok in tokens if tok)
 
 
-def query_problems(
-    conn: sqlite3.Connection,
-    query: str = "",
+def _build_problem_where(
     kind: str = "open",
     source: str = "",
     unflagged_only: bool = True,
@@ -628,10 +626,8 @@ def query_problems(
     unsolved_only: bool = True,
     max_difficulty: float | None = None,
     min_difficulty: float | None = None,
-    limit: int = 20,
-) -> list[dict[str, Any]]:
-    limit = max(1, min(int(limit), 100))
-    where = []
+) -> tuple[list[str], list[Any]]:
+    where: list[str] = []
     params: list[Any] = []
     if kind and kind != "all":
         where.append("p.kind = ?")
@@ -654,31 +650,55 @@ def query_problems(
     if min_difficulty is not None:
         where.append("(p.difficulty IS NOT NULL AND p.difficulty >= ?)")
         params.append(float(min_difficulty))
+    return where, params
 
+
+def _execute_problem_search(
+    conn: sqlite3.Connection,
+    query: str = "",
+    kind: str = "open",
+    source: str = "",
+    unflagged_only: bool = True,
+    unclaimed_only: bool = True,
+    unsolved_only: bool = True,
+    max_difficulty: float | None = None,
+    min_difficulty: float | None = None,
+    limit: int | None = 20,
+    count_only: bool = False,
+) -> Any:
+    where, params = _build_problem_where(
+        kind=kind,
+        source=source,
+        unflagged_only=unflagged_only,
+        unclaimed_only=unclaimed_only,
+        unsolved_only=unsolved_only,
+        max_difficulty=max_difficulty,
+        min_difficulty=min_difficulty,
+    )
     where_sql = ("WHERE " + " AND ".join(where)) if where else ""
+    select_sql = "COUNT(*)" if count_only else "p.*"
+    order_limit_sql = "" if count_only else "ORDER BY p.difficulty IS NULL, p.difficulty ASC, p.id ASC LIMIT ?"
     clean_query = query.replace("\x00", "").strip()
     if not clean_query:
-        sql = f"""
-            SELECT p.* FROM problems p
-            {where_sql}
-            ORDER BY p.difficulty IS NULL, p.difficulty ASC, p.id ASC
-            LIMIT ?
-        """
-        rows = conn.execute(sql, [*params, limit]).fetchall()
-        return [row_to_dict(r) for r in rows]
+        sql = f"SELECT {select_sql} FROM problems p {where_sql} {order_limit_sql}"
+        sql_params = params if count_only else [*params, limit]
+        if count_only:
+            return int(conn.execute(sql, sql_params).fetchone()[0])
+        return [row_to_dict(r) for r in conn.execute(sql, sql_params).fetchall()]
 
     fts_query = _fts_match_query(clean_query)
     if fts_query:
         sql = f"""
-            SELECT p.* FROM problems p
+            SELECT {select_sql} FROM problems p
             JOIN problems_fts f ON f.rowid = p.rowid
             {where_sql} {"AND" if where else "WHERE"} problems_fts MATCH ?
-            ORDER BY p.difficulty IS NULL, p.difficulty ASC, p.id ASC
-            LIMIT ?
+            {order_limit_sql}
         """
+        sql_params = [*params, fts_query] if count_only else [*params, fts_query, limit]
         try:
-            rows = conn.execute(sql, [*params, fts_query, limit]).fetchall()
-            return [row_to_dict(r) for r in rows]
+            if count_only:
+                return int(conn.execute(sql, sql_params).fetchone()[0])
+            return [row_to_dict(r) for r in conn.execute(sql, sql_params).fetchall()]
         except sqlite3.OperationalError:
             pass
 
@@ -693,16 +713,95 @@ def query_problems(
             "OR p.fields_json LIKE ? ESCAPE '\\' OR p.excerpt LIKE ? ESCAPE '\\')"
         )
         like_params.extend([pat, pat, pat, pat, pat])
-    combined_where = where + like_clauses
-    fallback_where_sql = "WHERE " + " AND ".join(combined_where)
-    sql = f"""
-        SELECT p.* FROM problems p
-        {fallback_where_sql}
-        ORDER BY p.difficulty IS NULL, p.difficulty ASC, p.id ASC
-        LIMIT ?
-    """
-    rows = conn.execute(sql, [*like_params, limit]).fetchall()
-    return [row_to_dict(r) for r in rows]
+    fallback_where_sql = "WHERE " + " AND ".join(where + like_clauses)
+    sql = f"SELECT {select_sql} FROM problems p {fallback_where_sql} {order_limit_sql}"
+    sql_params = like_params if count_only else [*like_params, limit]
+    if count_only:
+        return int(conn.execute(sql, sql_params).fetchone()[0])
+    return [row_to_dict(r) for r in conn.execute(sql, sql_params).fetchall()]
+
+
+def query_problems(
+    conn: sqlite3.Connection,
+    query: str = "",
+    kind: str = "open",
+    source: str = "",
+    unflagged_only: bool = True,
+    unclaimed_only: bool = True,
+    unsolved_only: bool = True,
+    max_difficulty: float | None = None,
+    min_difficulty: float | None = None,
+    limit: int = 20,
+) -> list[dict[str, Any]]:
+    clamped = max(1, min(int(limit), 100))
+    return _execute_problem_search(
+        conn,
+        query=query,
+        kind=kind,
+        source=source,
+        unflagged_only=unflagged_only,
+        unclaimed_only=unclaimed_only,
+        unsolved_only=unsolved_only,
+        max_difficulty=max_difficulty,
+        min_difficulty=min_difficulty,
+        limit=clamped,
+    )
+
+
+def query_problems_page(
+    conn: sqlite3.Connection,
+    query: str = "",
+    kind: str = "open",
+    source: str = "",
+    unflagged_only: bool = True,
+    unclaimed_only: bool = True,
+    unsolved_only: bool = True,
+    max_difficulty: float | None = None,
+    min_difficulty: float | None = None,
+    limit: int = 20,
+) -> tuple[list[dict[str, Any]], bool]:
+    """Fetch up to `limit` matching problems plus a `has_more` flag using a single LIMIT+1 query."""
+    clamped = max(1, min(int(limit), 100))
+    rows = _execute_problem_search(
+        conn,
+        query=query,
+        kind=kind,
+        source=source,
+        unflagged_only=unflagged_only,
+        unclaimed_only=unclaimed_only,
+        unsolved_only=unsolved_only,
+        max_difficulty=max_difficulty,
+        min_difficulty=min_difficulty,
+        limit=clamped + 1,
+    )
+    has_more = len(rows) > clamped
+    return rows[:clamped], has_more
+
+
+def count_problems(
+    conn: sqlite3.Connection,
+    query: str = "",
+    kind: str = "open",
+    source: str = "",
+    unflagged_only: bool = True,
+    unclaimed_only: bool = True,
+    unsolved_only: bool = True,
+    max_difficulty: float | None = None,
+    min_difficulty: float | None = None,
+) -> int:
+    """Count total problems matching the given filters and search query."""
+    return _execute_problem_search(
+        conn,
+        query=query,
+        kind=kind,
+        source=source,
+        unflagged_only=unflagged_only,
+        unclaimed_only=unclaimed_only,
+        unsolved_only=unsolved_only,
+        max_difficulty=max_difficulty,
+        min_difficulty=min_difficulty,
+        count_only=True,
+    )
 
 
 def query_review_candidates(
