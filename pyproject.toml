@@ -10,7 +10,25 @@ readme = "README.md"
 license = {text = "Apache-2.0"}
 requires-python = ">=3.10"
 authors = [{name = "hawktalktech"}]
+keywords = ["mcp", "lean4", "mathematics", "left-to-solve", "ai-agents", "sqlite"]
+classifiers = [
+    "License :: OSI Approved :: Apache Software License",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.10",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
+    "Programming Language :: Python :: 3.14",
+    "Scientific/Engineering :: Mathematics",
+    "Intended Audience :: Science/Research",
+    "Topic :: Software Development :: Libraries",
+]
 dependencies = []
+
+[project.urls]
+Homepage = "https://github.com/hawktalktech/lts-mcp"
+Repository = "https://github.com/hawktalktech/lts-mcp"
+Issues = "https://github.com/hawktalktech/lts-mcp/issues"
 
 [project.scripts]
 lts-mcp = "lts_mcp.server:main"

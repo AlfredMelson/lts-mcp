@@ -40,9 +40,13 @@ Hard conjectures rarely fall to a single one-shot prompt, and 5 agents working b
 
 ### 1. Install
 ```bash
-pip install "git+https://github.com/hawktalktech/lts-mcp.git"
+pip install lts-mcp
 # or run without installing via uvx:
-uvx --from "git+https://github.com/hawktalktech/lts-mcp.git" lts-mcp
+uvx lts-mcp
+```
+For contributors (editable install from source):
+```bash
+git clone https://github.com/hawktalktech/lts-mcp.git && cd lts-mcp && pip install -e .
 ```
 
 ### 2. Seed your local SQLite index (~10s, zero Git clone)
