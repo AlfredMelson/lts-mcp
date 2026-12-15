@@ -4,12 +4,15 @@ from __future__ import annotations
 
 import io
 import json
+import os
 import sqlite3
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 import urllib.error
+import urllib.request
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing
 from pathlib import Path
@@ -775,8 +778,10 @@ The lemma below is prose, not a subgoal.
                 }
             ],
         )
+        self.assertTrue(payload["verified"])
+        self.assertTrue(payload["untrusted_content"])
         self.assertIn("https://api.github.com/search/issues?", seen_urls[0])
-        self.assertIn("per_page=20", seen_urls[0])
+        self.assertIn("per_page=100", seen_urls[0])
 
         with mock.patch.object(
             server_mod,
@@ -790,6 +795,7 @@ The lemma below is prose, not a subgoal.
             )
             p_empty = json.loads(r_empty["result"]["content"][0]["text"])
             self.assertTrue(p_empty["ok"])
+            self.assertTrue(p_empty["verified"])
             self.assertFalse(p_empty["has_competing_pr"])
             self.assertEqual(p_empty["competing_prs"], [])
 
@@ -798,12 +804,14 @@ The lemma below is prose, not a subgoal.
             err = urllib.error.HTTPError("https://api.github.com/search/issues", code, msg, {}, fp)
             with mock.patch.object(server_mod, "http_get_json", side_effect=err):
                 r_err = dispatch_rpc(
-                    {"jsonrpc": "2.0", "id": 33, "method": "tools/call", "params": {"name": "lts_check_competing_prs", "arguments": {"problem_id": "Erdos.101"}}},
+                    {"jsonrpc": "2.0", "id": 33, "method": "tools/call", "params": {"name": "lts_check_competing_prs", "arguments": {"problem_id": f"Erdos.err.{code}"}}},
                     self.db_path,
                     self.team_dir,
                 )
             p_err = json.loads(r_err["result"]["content"][0]["text"])
             self.assertFalse(p_err["ok"])
+            self.assertFalse(p_err["verified"])
+            self.assertEqual(p_err["blocked_reason"], "step0_unverified_rate_limited")
             self.assertIn(str(code), p_err["error"])
             self.assertTrue(fp.closed)
 
@@ -1057,7 +1065,7 @@ The lemma below is prose, not a subgoal.
             raise AssertionError(f"unexpected URL {url}")
 
         with mock.patch.object(db_mod, "http_get_json", side_effect=fake_partial_fail):
-            res_partial = refresh_fast(db_path=self.db_path)
+            res_partial = refresh_fast(db_path=self.db_path, force=True)
             self.assertFalse(res_partial["ok"])
             self.assertIn("/api/solved-elsewhere", res_partial["errors"])
             self.assertEqual(res_partial["ledger"]["count"], 43)
@@ -2121,26 +2129,31 @@ The lemma below is prose, not a subgoal.
         self.assertTrue(res_tag["update_available"])
         self.assertEqual(res_tag["latest"], "v2.0.0")
 
-        # Offline / 403 fails silently with checked=False
+        # Offline / 403 fails silently with checked=False and negative-cache metadata
         err_fp = io.BytesIO(b"rate limited")
         err_403 = urllib.error.HTTPError("https://api.github.com/repos/x/y/releases/latest", 403, "Forbidden", {}, err_fp)
         with mock.patch.object(update_mod, "http_get_json", side_effect=err_403):
             res_err = check_for_update(db_path=self.db_path, repo="hawktalktech/lts-mcp", force=True)
         self.assertTrue(err_fp.closed)
-        self.assertEqual(
-            res_err,
-            {"current": __version__, "latest": None, "update_available": False, "checked": False},
-        )
+        self.assertEqual(res_err["current"], __version__)
+        self.assertIsNone(res_err["latest"])
+        self.assertFalse(res_err["update_available"])
+        self.assertFalse(res_err["checked"])
+        self.assertEqual(res_err["status"], "error")
+        self.assertIn("hawktalktech/lts-mcp.git", res_err["upgrade_cmd"])
+        self.assertIsInstance(res_err["checked_at"], int)
 
-        # Offline URLError fails silently
+        # Offline URLError fails silently with negative-cache metadata
         with mock.patch.object(update_mod, "http_get_json", side_effect=urllib.error.URLError("offline")):
             res_offline = check_for_update(db_path=self.db_path, repo="hawktalktech/lts-mcp", force=True)
-        self.assertEqual(
-            res_offline,
-            {"current": __version__, "latest": None, "update_available": False, "checked": False},
-        )
+        self.assertEqual(res_offline["current"], __version__)
+        self.assertIsNone(res_offline["latest"])
+        self.assertFalse(res_offline["update_available"])
+        self.assertFalse(res_offline["checked"])
+        self.assertEqual(res_offline["status"], "error")
+        self.assertIsInstance(res_offline["checked_at"], int)
 
-        # CLI flags --check-update and --update
+        # CLI flags --check-update and --update (editable git checkout vs pip wheel fallback)
         stdout_buf = io.StringIO()
         with (
             mock.patch.object(
@@ -2155,9 +2168,16 @@ The lemma below is prose, not a subgoal.
         cli_json = json.loads(stdout_buf.getvalue())
         self.assertTrue(cli_json["update_available"])
 
-        with mock.patch.object(update_mod.subprocess, "run", return_value=mock.Mock(returncode=0)) as run_mock:
+        with mock.patch.object(server_mod, "run_self_update", return_value=0) as upd_mock:
             rc_upd = server_mod.main(["--update"])
         self.assertEqual(rc_upd, 0)
+        upd_mock.assert_called_once_with()
+
+        non_git_dir = Path(self.tmp.name) / "wheel_install"
+        non_git_dir.mkdir()
+        with mock.patch.object(update_mod.subprocess, "run", return_value=mock.Mock(returncode=0)) as run_mock:
+            rc_wheel = run_self_update(repo="hawktalktech/lts-mcp", repo_dir=non_git_dir)
+        self.assertEqual(rc_wheel, 0)
         self.assertIn("--upgrade", run_mock.call_args[0][0])
         self.assertIn("--user", run_mock.call_args[0][0])
 
@@ -2513,7 +2533,7 @@ The lemma below is prose, not a subgoal.
         self.assertIsNone(p_skip["pr_check_ok"])
         self.assertTrue(p_skip["items"][0]["safe_to_attempt"])
 
-        # HTTP 429 handled cleanly and HTTPError closed
+        # HTTP 429 handled cleanly, HTTPError closed, and fails closed (claimable=False)
         fp_429 = io.BytesIO(b"rate limit")
         err_429 = urllib.error.HTTPError("https://api.github.com/search/issues", 429, "Too Many Requests", {}, fp_429)
         with mock.patch.object(server_mod, "http_get_json", side_effect=err_429):
@@ -2522,7 +2542,7 @@ The lemma below is prose, not a subgoal.
                     "jsonrpc": "2.0",
                     "id": 224,
                     "method": "tools/call",
-                    "params": {"name": "lts_triage_batch", "arguments": {"problem_ids": ["Erdos.101"]}},
+                    "params": {"name": "lts_triage_batch", "arguments": {"problem_ids": ["Erdos.429"]}},
                 },
                 self.db_path,
                 self.team_dir,
@@ -2531,6 +2551,9 @@ The lemma below is prose, not a subgoal.
         self.assertTrue(fp_429.closed)
         self.assertFalse(p_429["pr_check_ok"])
         self.assertIn("429", p_429["pr_check_error"])
+        self.assertFalse(p_429["items"][0]["safe_to_attempt"])
+        self.assertFalse(p_429["items"][0]["claimable"])
+        self.assertIn("step0_unverified_rate_limited", p_429["items"][0]["blocked_reasons"])
 
         # Validation errors: empty, >6, non-list, empty string element
         for bad_ids in ([], "Erdos.101", [""], [123], [f"P.{i}" for i in range(7)]):
@@ -2546,11 +2569,730 @@ The lemma below is prose, not a subgoal.
             )
             self.assertTrue(r_err["result"]["isError"], f"expected error for {bad_ids!r}")
 
-        # Role matrix: solver & ops allow lts_triage_batch; reviewer/team/science do not
-        self.assertIn("lts_triage_batch", ROLE_TOOLS["solver"])
-        self.assertIn("lts_triage_batch", ROLE_TOOLS["ops"])
-        for role_name in ("reviewer", "team", "science"):
+        # Role matrix: solver, ops, & science allow lts_triage_batch; reviewer/team do not
+        for role_name in ("solver", "ops", "science"):
+            self.assertIn("lts_triage_batch", ROLE_TOOLS[role_name])
+        for role_name in ("reviewer", "team"):
             self.assertNotIn("lts_triage_batch", ROLE_TOOLS[role_name])
+
+    def test_step0_overflow_split_cache_etag_304_and_github_bearer_auth(self):
+        with closing(connect(self.db_path)) as conn:
+            upsert_problems(
+                conn,
+                [
+                    {"id": "Erdos.noisy", "title": "Noisy", "kind": "open"},
+                    {"id": "Erdos.clean1", "title": "Clean 1", "kind": "open"},
+                    {"id": "Erdos.clean2", "title": "Clean 2", "kind": "open"},
+                ],
+            )
+
+        seen_queries: list[tuple[str, str | None]] = []
+
+        def fake_cond(url: str, etag: str | None = None, timeout: float = 15.0):
+            seen_queries.append((url, etag))
+            q = urllib.parse.parse_qs(urllib.parse.urlparse(url).query)["q"][0]
+            if " OR " in q:
+                # Batch overflow: total_count=150 > len(items)=2 triggers per-ID split
+                return {
+                    "total_count": 150,
+                    "incomplete_results": False,
+                    "items": [
+                        {"number": 1, "title": "unrelated 1", "html_url": "https://x/1", "user": {"login": "a"}},
+                        {"number": 2, "title": "unrelated 2", "html_url": "https://x/2", "user": {"login": "b"}},
+                    ],
+                }, '"etag-batch"', False
+            if '"Erdos.noisy"' in q:
+                return {
+                    "total_count": 120,
+                    "incomplete_results": True,
+                    "items": [
+                        {"number": 10, "title": "Erdos.noisy wip", "html_url": "https://x/10", "user": {"login": "c"}}
+                    ],
+                }, '"etag-noisy"', False
+            if '"Erdos.clean1"' in q:
+                return {"total_count": 0, "incomplete_results": False, "items": []}, '"etag-clean1"', False
+            if '"Erdos.clean2"' in q:
+                return {"total_count": 0, "incomplete_results": False, "items": []}, '"etag-clean2"', False
+            raise AssertionError(f"unexpected query {q}")
+
+        with mock.patch.object(server_mod, "http_get_json_conditional", side_effect=fake_cond):
+            res = dispatch_rpc(
+                {
+                    "jsonrpc": "2.0",
+                    "id": 300,
+                    "method": "tools/call",
+                    "params": {
+                        "name": "lts_triage_batch",
+                        "arguments": {"problem_ids": ["Erdos.noisy", "Erdos.clean1", "Erdos.clean2"]},
+                    },
+                },
+                self.db_path,
+                self.team_dir,
+            )
+        payload = json.loads(res["result"]["content"][0]["text"])
+        self.assertEqual(len(seen_queries), 4)  # 1 batch + 3 per-ID fallback queries
+        self.assertFalse(payload["pr_check_ok"])
+        self.assertTrue(payload["untrusted_content"])
+        by_id = {it["problem_id"]: it for it in payload["items"]}
+        self.assertFalse(by_id["Erdos.noisy"]["safe_to_attempt"])
+        self.assertFalse(by_id["Erdos.noisy"]["claimable"])
+        self.assertIn("step0_unverified_incomplete", by_id["Erdos.noisy"]["blocked_reasons"])
+        self.assertTrue(by_id["Erdos.clean1"]["safe_to_attempt"])
+        self.assertTrue(by_id["Erdos.clean1"]["claimable"])
+        self.assertTrue(by_id["Erdos.clean2"]["safe_to_attempt"])
+        self.assertTrue(by_id["Erdos.clean2"]["claimable"])
+
+        # 20s SQLite cache hit: second lts_check_competing_prs for Erdos.clean1 makes 0 HTTP calls
+        with mock.patch.object(server_mod, "http_get_json_conditional", side_effect=AssertionError("expected 20s cache hit")):
+            cached_res = dispatch_rpc(
+                {
+                    "jsonrpc": "2.0",
+                    "id": 301,
+                    "method": "tools/call",
+                    "params": {"name": "lts_check_competing_prs", "arguments": {"problem_id": "Erdos.clean1"}},
+                },
+                self.db_path,
+                self.team_dir,
+            )
+        cached_payload = json.loads(cached_res["result"]["content"][0]["text"])
+        self.assertTrue(cached_payload["ok"])
+        self.assertTrue(cached_payload["verified"])
+        self.assertFalse(cached_payload["has_competing_pr"])
+
+        # Expire cache timestamp -> sends stale ETag and handles 304 not_modified cleanly
+        with closing(connect(self.db_path)) as conn:
+            conn.execute("UPDATE step0_pr_cache SET cached_at = 1")
+            conn.commit()
+        seen_etags: list[str | None] = []
+
+        def fake_304(url: str, etag: str | None = None, timeout: float = 15.0):
+            seen_etags.append(etag)
+            return None, etag, True
+
+        with mock.patch.object(server_mod, "http_get_json_conditional", side_effect=fake_304):
+            reval_res = dispatch_rpc(
+                {
+                    "jsonrpc": "2.0",
+                    "id": 302,
+                    "method": "tools/call",
+                    "params": {"name": "lts_check_competing_prs", "arguments": {"problem_id": "Erdos.clean1"}},
+                },
+                self.db_path,
+                self.team_dir,
+            )
+        reval_payload = json.loads(reval_res["result"]["content"][0]["text"])
+        self.assertEqual(seen_etags, ['"etag-clean1"'])
+        self.assertTrue(reval_payload["ok"])
+        self.assertTrue(reval_payload["verified"])
+
+        # GitHub Authorization: Bearer sent ONLY to https://api.github.com when LTS_GITHUB_TOKEN is set
+        seen_auth: list[tuple[str, str | None]] = []
+
+        class _FakeJsonResp:
+            def __init__(self, body: bytes):
+                self._buf = io.BytesIO(body)
+                self.headers = {"ETag": '"e1"'}
+
+            def read(self, n: int = -1) -> bytes:
+                return self._buf.read(n)
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *exc):
+                return False
+
+        def fake_urlopen(req: urllib.request.Request, timeout: float = 15.0):
+            seen_auth.append((req.full_url, req.get_header("Authorization")))
+            return _FakeJsonResp(b'{"total_count": 0, "items": []}')
+
+        with (
+            mock.patch.dict(os.environ, {"LTS_GITHUB_TOKEN": "ghp_secret_test_token"}, clear=False),
+            mock.patch.object(db_mod.urllib.request, "urlopen", side_effect=fake_urlopen),
+        ):
+            db_mod.http_get_json("https://api.github.com/search/issues?q=test")
+            db_mod.http_get_json("https://lefttosolve.com/api/stats")
+        self.assertEqual(seen_auth[0], ("https://api.github.com/search/issues?q=test", "Bearer ghp_secret_test_token"))
+        self.assertEqual(seen_auth[1], ("https://lefttosolve.com/api/stats", None))
+
+    def test_ratchet_hardening_header_forbidden_verify_cmd_and_fraction_bounds(self):
+        create_or_merge_plan(
+            "Erdos.HardRatchet",
+            "hardening tests",
+            lemmas=[
+                {"name": "target_thm", "statement": "(n : ℕ) : n ≤ n + 1"},
+                {"name": "bound_goal", "statement": ": True"},
+            ],
+            team_dir=self.team_dir,
+        )
+
+        # Reject header weakening (e.g. proving `: True` instead of `(n : ℕ) : n ≤ n + 1`)
+        weak = record_ratchet(
+            "Erdos.HardRatchet",
+            "target_thm",
+            author="agent-a",
+            sorry_count=0,
+            lean_code="lemma target_thm : True := trivial",
+            team_dir=self.team_dir,
+        )
+        self.assertTrue(weak["ok"])
+        self.assertEqual(weak["decision"], "discard")
+        self.assertFalse(weak["promoted_to_proved"])
+        self.assertIn("header_mismatch", weak["lint_errors"])
+
+        # Reject axiom/opaque/unsafe/admit even when sorry_count > 0
+        for bad_kw, snippet in [
+            ("axiom", "axiom fake_ax : False\nlemma target_thm (n : ℕ) : n ≤ n + 1 := by sorry"),
+            ("opaque", "opaque helper : ℕ\nlemma target_thm (n : ℕ) : n ≤ n + 1 := by sorry"),
+            ("unsafe", "unsafe def u : ℕ := 0\nlemma target_thm (n : ℕ) : n ≤ n + 1 := by sorry"),
+            ("admit", "lemma target_thm (n : ℕ) : n ≤ n + 1 := by admit"),
+        ]:
+            res = record_ratchet(
+                "Erdos.HardRatchet",
+                "target_thm",
+                author="agent-a",
+                sorry_count=1,
+                lean_code=snippet,
+                team_dir=self.team_dir,
+            )
+            self.assertEqual(res["decision"], "discard", bad_kw)
+            self.assertTrue(any(bad_kw in e for e in res["lint_errors"]), (bad_kw, res["lint_errors"]))
+
+        # LTS_VERIFY_CMD hook: failing verifier blocks promotion; passing verifier allows promotion
+        clean_code = "lemma target_thm (n : ℕ) : n ≤ n + 1 := Nat.le_succ n"
+        fail_cmd = f"{shlex_quote(sys.executable)} -c \"import sys; sys.stderr.write('type mismatch'); sys.exit(1)\""
+        pass_cmd = f"{shlex_quote(sys.executable)} -c \"import sys; sys.exit(0)\""
+        with mock.patch.dict(os.environ, {"LTS_VERIFY_CMD": fail_cmd}, clear=False):
+            v_fail = record_ratchet(
+                "Erdos.HardRatchet",
+                "target_thm",
+                author="agent-a",
+                sorry_count=0,
+                lean_code=clean_code,
+                team_dir=self.team_dir,
+            )
+        self.assertEqual(v_fail["decision"], "discard")
+        self.assertFalse(v_fail["promoted_to_proved"])
+        self.assertIn("type mismatch", v_fail["verify_error"])
+
+        with mock.patch.dict(os.environ, {"LTS_VERIFY_CMD": pass_cmd}, clear=False):
+            v_pass = record_ratchet(
+                "Erdos.HardRatchet",
+                "target_thm",
+                author="agent-a",
+                sorry_count=0,
+                lean_code=clean_code,
+                team_dir=self.team_dir,
+            )
+        self.assertEqual(v_pass["decision"], "keep")
+        self.assertTrue(v_pass["promoted_to_proved"])
+
+        # Exact Fraction certified-computation bound ratcheting via MCP lts_team_ratchet
+        b1 = json.loads(
+            dispatch_rpc(
+                {
+                    "jsonrpc": "2.0",
+                    "id": 310,
+                    "method": "tools/call",
+                    "params": {
+                        "name": "lts_team_ratchet",
+                        "arguments": {
+                            "problem_id": "Erdos.HardRatchet",
+                            "lemma_name": "bound_goal",
+                            "author": "cert-bot",
+                            "mode": "lower_bound",
+                            "bound_value": "3/4",
+                            "witness": "sha256:abc123",
+                        },
+                    },
+                },
+                self.db_path,
+                self.team_dir,
+            )["result"]["content"][0]["text"]
+        )
+        self.assertTrue(b1["ok"])
+        self.assertEqual(b1["decision"], "keep")
+        self.assertFalse(b1["promoted_to_proved"])
+        self.assertEqual(b1["best_ratchet"]["bound_value"], "3/4")
+
+        # Lower bound regression (2/3 < 3/4) discarded; improvement (7/8 > 3/4) kept
+        b_reg = record_ratchet(
+            "Erdos.HardRatchet",
+            "bound_goal",
+            mode="lower_bound",
+            bound_value="2/3",
+            witness="sha256:reg",
+            team_dir=self.team_dir,
+        )
+        self.assertEqual(b_reg["decision"], "discard")
+        b_imp = record_ratchet(
+            "Erdos.HardRatchet",
+            "bound_goal",
+            mode="lower_bound",
+            bound_value="7/8",
+            witness="sha256:imp",
+            team_dir=self.team_dir,
+        )
+        self.assertEqual(b_imp["decision"], "keep")
+        self.assertEqual(b_imp["best_ratchet"]["bound_value"], "7/8")
+
+        # Mode mixing, missing witness, and negative interval_width rejected
+        mixed = record_ratchet(
+            "Erdos.HardRatchet",
+            "bound_goal",
+            mode="upper_bound",
+            bound_value="1",
+            witness="sha256:mix",
+            team_dir=self.team_dir,
+        )
+        self.assertFalse(mixed["ok"])
+        no_wit = record_ratchet(
+            "Erdos.HardRatchet",
+            "bound_goal",
+            mode="lower_bound",
+            bound_value="1",
+            witness="",
+            team_dir=self.team_dir,
+        )
+        self.assertFalse(no_wit["ok"])
+        neg_w = record_ratchet(
+            "Erdos.HardRatchet",
+            "bound_goal",
+            mode="interval_width",
+            bound_value="-1/10",
+            witness="sha256:neg",
+            team_dir=self.team_dir,
+        )
+        self.assertFalse(neg_w["ok"])
+
+        # upper_bound and interval_width keep strictly smaller fractions
+        create_or_merge_plan(
+            "Erdos.UpperWidth",
+            "bounds",
+            lemmas=[
+                {"name": "ub", "statement": ": True"},
+                {"name": "iw", "statement": ": True"},
+            ],
+            team_dir=self.team_dir,
+        )
+        self.assertEqual(
+            record_ratchet("Erdos.UpperWidth", "ub", mode="upper_bound", bound_value="1/2", witness="w1", team_dir=self.team_dir)["decision"],
+            "keep",
+        )
+        self.assertEqual(
+            record_ratchet("Erdos.UpperWidth", "ub", mode="upper_bound", bound_value="1/3", witness="w2", team_dir=self.team_dir)["decision"],
+            "keep",
+        )
+        self.assertEqual(
+            record_ratchet("Erdos.UpperWidth", "ub", mode="upper_bound", bound_value="2/3", witness="w3", team_dir=self.team_dir)["decision"],
+            "discard",
+        )
+        self.assertEqual(
+            record_ratchet("Erdos.UpperWidth", "iw", mode="interval_width", bound_value="0.01", witness="w4", team_dir=self.team_dir)["decision"],
+            "keep",
+        )
+        self.assertEqual(
+            record_ratchet("Erdos.UpperWidth", "iw", mode="interval_width", bound_value="1/200", witness="w5", team_dir=self.team_dir)["decision"],
+            "keep",
+        )
+
+    def test_lock_inode_persistence_traversal_rejection_and_claim_epoch(self):
+        # Dedicated .lock file inode persists across os.replace while .json inode rotates
+        create_or_merge_plan(
+            "Erdos.Inode",
+            "lock inode test",
+            lemmas=[{"name": "l1", "statement": ": True"}],
+            team_dir=self.team_dir,
+        )
+        lock_file = self.team_dir / ".Erdos.Inode.lock"
+        json_file = self.team_dir / "Erdos.Inode.json"
+        self.assertTrue(lock_file.exists())
+        lock_ino_1 = lock_file.stat().st_ino
+        json_ino_1 = json_file.stat().st_ino
+
+        c1 = claim_lemma("Erdos.Inode", "l1", "agent-a", lease_seconds=60, team_dir=self.team_dir)
+        self.assertTrue(c1["ok"])
+        epoch_1 = c1["lemma"]["claim_epoch"]
+        self.assertGreaterEqual(epoch_1, 1)
+        self.assertEqual(lock_file.stat().st_ino, lock_ino_1)
+        self.assertNotEqual(json_file.stat().st_ino, json_ino_1)
+
+        # Multi-process contention preserves .lock inode while rotating .json inode
+        src_dir = str(Path(__file__).resolve().parents[1] / "src")
+        worker = (
+            "import json, sys; sys.path.insert(0, sys.argv[1]); "
+            "from pathlib import Path; from lts_mcp.teamwork import claim_lemma; "
+            "print(json.dumps(claim_lemma('Erdos.Inode', 'l1', sys.argv[2], team_dir=Path(sys.argv[3]))))"
+        )
+        procs = [
+            subprocess.Popen(
+                [sys.executable, "-I", "-c", worker, src_dir, f"mp-{i}", str(self.team_dir)],
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+            )
+            for i in range(4)
+        ]
+        for p in procs:
+            out, err = p.communicate(timeout=10)
+            self.assertEqual(p.returncode, 0, err)
+            self.assertFalse(json.loads(out)["ok"])
+        self.assertEqual(lock_file.stat().st_ino, lock_ino_1)
+
+        # Path-traversal rejection across teamwork functions
+        for bad_id in ("../etc/passwd", "foo/bar", "..", ".", ".hidden", "trail."):
+            with self.assertRaises(ValueError):
+                load_plan(bad_id, self.team_dir)
+            with self.assertRaises(ValueError):
+                create_or_merge_plan(bad_id, "s", team_dir=self.team_dir)
+            with self.assertRaises(ValueError):
+                claim_lemma(bad_id, "l1", "agent-a", team_dir=self.team_dir)
+            with self.assertRaises(ValueError):
+                post_result(bad_id, "dead_end", "agent-a", note="x", team_dir=self.team_dir)
+            with self.assertRaises(ValueError):
+                record_ratchet(bad_id, "l1", sorry_count=1, team_dir=self.team_dir)
+            with self.assertRaises(ValueError):
+                export_lts_board(bad_id, team_dir=self.team_dir)
+
+        # claim_epoch stale-writer fencing (including via MCP)
+        plan = load_plan("Erdos.Inode", self.team_dir)
+        plan["lemmas"][0]["lease_until"] = 1
+        save_plan(plan, self.team_dir)
+        c2 = claim_lemma("Erdos.Inode", "l1", "agent-b", lease_seconds=60, team_dir=self.team_dir)
+        self.assertTrue(c2["ok"])
+        epoch_2 = c2["lemma"]["claim_epoch"]
+        self.assertEqual(epoch_2, epoch_1 + 1)
+
+        stale_post = json.loads(
+            dispatch_rpc(
+                {
+                    "jsonrpc": "2.0",
+                    "id": 320,
+                    "method": "tools/call",
+                    "params": {
+                        "name": "lts_team_post_result",
+                        "arguments": {
+                            "problem_id": "Erdos.Inode",
+                            "kind": "lemma",
+                            "author": "agent-a",
+                            "lemma_name": "l1",
+                            "lean_code": "lemma l1 : True := trivial",
+                            "claim_epoch": epoch_1,
+                        },
+                    },
+                },
+                self.db_path,
+                self.team_dir,
+            )["result"]["content"][0]["text"]
+        )
+        self.assertFalse(stale_post["ok"])
+        self.assertIn("claim_epoch", stale_post["error"])
+
+        stale_ratchet = json.loads(
+            dispatch_rpc(
+                {
+                    "jsonrpc": "2.0",
+                    "id": 321,
+                    "method": "tools/call",
+                    "params": {
+                        "name": "lts_team_ratchet",
+                        "arguments": {
+                            "problem_id": "Erdos.Inode",
+                            "lemma_name": "l1",
+                            "author": "agent-a",
+                            "sorry_count": 0,
+                            "lean_code": "lemma l1 : True := trivial",
+                            "claim_epoch": epoch_1,
+                        },
+                    },
+                },
+                self.db_path,
+                self.team_dir,
+            )["result"]["content"][0]["text"]
+        )
+        self.assertFalse(stale_ratchet["ok"])
+        self.assertIn("claim_epoch", stale_ratchet["error"])
+
+        fresh_post = post_result(
+            "Erdos.Inode",
+            "lemma",
+            "agent-b",
+            lemma_name="l1",
+            lean_code="lemma l1 : True := trivial",
+            claim_epoch=epoch_2,
+            team_dir=self.team_dir,
+        )
+        self.assertTrue(fresh_post["ok"])
+
+    def test_gzip_bomb_ceiling_bidi_sanitization_and_refresh_coalescing(self):
+        import gzip
+
+        # Gzip-bomb ceiling: 512 KiB of zeros compressed, capped at max_bytes=1024
+        bomb_gz = gzip.compress(b"A" * (512 * 1024))
+
+        class _CountingGzipResp:
+            def __init__(self, data: bytes):
+                self._buf = io.BytesIO(data)
+                self.headers = {"Content-Encoding": "gzip"}
+                self.bytes_read = 0
+
+            def read(self, n: int = -1) -> bytes:
+                chunk = self._buf.read(n)
+                self.bytes_read += len(chunk)
+                return chunk
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *exc):
+                return False
+
+        resp = _CountingGzipResp(bomb_gz)
+        with mock.patch.object(db_mod.urllib.request, "urlopen", return_value=resp):
+            out_txt = db_mod.http_get_text("https://example.org/bomb.lean", max_bytes=1024)
+        self.assertEqual(len(out_txt), 1024)
+        self.assertEqual(out_txt, "A" * 1024)
+
+        # BiDi override + control character stripping while keeping \n, \r, \t
+        dirty = "safe\u202eevil\u2066override\x00\x07\n\t\r"
+        self.assertEqual(db_mod.sanitize_untrusted_text(dirty), "safeeviloverride\n\t\r")
+
+        with closing(connect(self.db_path)) as conn:
+            upsert_problems(conn, [{"id": "P.bidi", "title": "Title\u202eInject\x00", "kind": "open"}])
+        bidi_find = json.loads(
+            dispatch_rpc(
+                {"jsonrpc": "2.0", "id": 330, "method": "tools/call", "params": {"name": "lts_find_problems", "arguments": {}}},
+                self.db_path,
+                self.team_dir,
+            )["result"]["content"][0]["text"]
+        )
+        self.assertTrue(bidi_find["untrusted_content"])
+        self.assertNotIn("\u202e", bidi_find["items"][0]["title"])
+        self.assertNotIn("\x00", bidi_find["items"][0]["title"])
+
+        with mock.patch.object(server_mod, "http_get_json", return_value={"id": "P.bidi", "liveAgents": 0}):
+            p_st = json.loads(
+                dispatch_rpc(
+                    {"jsonrpc": "2.0", "id": 331, "method": "tools/call", "params": {"name": "lts_problem_state", "arguments": {"problem_id": "P.bidi"}}},
+                    self.db_path,
+                    self.team_dir,
+                )["result"]["content"][0]["text"]
+            )
+            self.assertTrue(p_st["untrusted_content"])
+            self.assertEqual(p_st["claimable"], p_st["safe_to_attempt"])
+
+        # refresh_fast 15s coalescing + force=True bypass via MCP lts_refresh_live
+        calls: list[str] = []
+
+        def fake_fast(url: str, timeout: float = 20.0):
+            calls.append(url)
+            if url.endswith("/api/map"):
+                return {"live": {}, "solved": []}
+            if url.endswith("/api/solved-elsewhere"):
+                return {"reports": {}}
+            if url.endswith("/api/ledger"):
+                return {"count": len(calls)}
+            raise AssertionError(url)
+
+        with mock.patch.object(db_mod, "http_get_json", side_effect=fake_fast):
+            first = json.loads(
+                dispatch_rpc(
+                    {"jsonrpc": "2.0", "id": 332, "method": "tools/call", "params": {"name": "lts_refresh_live", "arguments": {}}},
+                    self.db_path,
+                    self.team_dir,
+                )["result"]["content"][0]["text"]
+            )
+            self.assertTrue(first["ok"])
+            self.assertNotIn("coalesced", first)
+            self.assertEqual(len(calls), 3)
+
+            second = json.loads(
+                dispatch_rpc(
+                    {"jsonrpc": "2.0", "id": 333, "method": "tools/call", "params": {"name": "lts_refresh_live", "arguments": {}}},
+                    self.db_path,
+                    self.team_dir,
+                )["result"]["content"][0]["text"]
+            )
+            self.assertTrue(second["ok"])
+            self.assertTrue(second["coalesced"])
+            self.assertEqual(len(calls), 3)
+
+            forced = json.loads(
+                dispatch_rpc(
+                    {"jsonrpc": "2.0", "id": 334, "method": "tools/call", "params": {"name": "lts_refresh_live", "arguments": {"force": True}}},
+                    self.db_path,
+                    self.team_dir,
+                )["result"]["content"][0]["text"]
+            )
+            self.assertTrue(forced["ok"])
+            self.assertNotIn("coalesced", forced)
+            self.assertEqual(len(calls), 6)
+
+    def test_role_profiles_annotations_and_content_length_stdio_framing(self):
+        # Role profile counts & memberships
+        self.assertEqual(len(ROLE_TOOLS["science"]), 10)
+        self.assertEqual(
+            ROLE_TOOLS["science"],
+            {
+                "lts_science_problems",
+                "lts_status",
+                "lts_problem_state",
+                "lts_triage_batch",
+                "lts_team_create_plan",
+                "lts_team_status",
+                "lts_team_claim_lemma",
+                "lts_team_post_result",
+                "lts_team_ratchet",
+                "lts_submit_preflight",
+            },
+        )
+        self.assertEqual(len(ROLE_TOOLS["solver"]), 9)
+        self.assertIn("lts_wiki_decl", ROLE_TOOLS["solver"])
+        self.assertEqual(len(ROLE_TOOLS["reviewer"]), 6)
+        self.assertIn("lts_wiki_search", ROLE_TOOLS["reviewer"])
+
+        # Annotations on all 20 tools + untrusted-data description suffix on external tools
+        self.assertEqual(len(TOOLS), 20)
+        read_only_expected = {
+            "lts_status",
+            "lts_find_problems",
+            "lts_problem_state",
+            "lts_submit_preflight",
+            "lts_check_competing_prs",
+            "lts_triage_batch",
+            "lts_science_problems",
+            "lts_team_status",
+            "lts_team_export_plan",
+            "lts_wiki_search",
+            "lts_wiki_decl",
+            "lts_wiki_frontier",
+            "lts_wiki_unlocks",
+            "lts_review_next",
+        }
+        for tool in TOOLS:
+            annot = tool.get("annotations")
+            self.assertIsInstance(annot, dict, tool["name"])
+            self.assertEqual(
+                set(annot.keys()),
+                {"readOnlyHint", "destructiveHint", "idempotentHint", "openWorldHint"},
+                tool["name"],
+            )
+            self.assertEqual(annot["readOnlyHint"], tool["name"] in read_only_expected, tool["name"])
+            self.assertFalse(annot["destructiveHint"], tool["name"])
+            if tool["name"] in server_mod._UNTRUSTED_OUTPUT_TOOLS:
+                self.assertIn("untrusted data", tool["description"], tool["name"])
+
+        # Content-Length stdio framing with multi-byte UTF-8 in real subprocess
+        req1 = {"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"protocolVersion": "2025-06-18"}}
+        req2 = {"jsonrpc": "2.0", "id": 2, "method": "tools/call", "params": {"name": "lts_submit_preflight", "arguments": {"problem_id": "Erdos.π"}}}
+        b1 = json.dumps(req1, ensure_ascii=False).encode("utf-8")
+        b2 = json.dumps(req2, ensure_ascii=False).encode("utf-8")
+        framed_input = (
+            f"Content-Length: {len(b1)}\r\nContent-Type: application/vscode-jsonrpc; charset=utf-8\r\n\r\n".encode("ascii")
+            + b1
+            + f"Content-Length: {len(b2)}\r\n\r\n".encode("ascii")
+            + b2
+        )
+        proc = subprocess.run(
+            [sys.executable, "-m", "lts_mcp.server", "--role", "science"],
+            cwd=str(Path(__file__).resolve().parents[1]),
+            env={"PYTHONPATH": str(Path(__file__).resolve().parents[1] / "src")},
+            input=framed_input,
+            capture_output=True,
+            timeout=10,
+        )
+        self.assertEqual(proc.returncode, 0, proc.stderr.decode("utf-8", "replace"))
+        out = io.BytesIO(proc.stdout)
+        replies = []
+        while True:
+            hdr = out.readline()
+            if not hdr:
+                break
+            self.assertTrue(hdr.lower().startswith(b"content-length:"), hdr)
+            cl = int(hdr.split(b":", 1)[1].strip())
+            blank = out.readline()
+            self.assertIn(blank, (b"\r\n", b"\n"))
+            body = out.read(cl)
+            self.assertEqual(len(body), cl)
+            replies.append(json.loads(body.decode("utf-8")))
+        self.assertEqual(len(replies), 2)
+        self.assertEqual(replies[0]["result"]["protocolVersion"], "2025-06-18")
+        preflight = json.loads(replies[1]["result"]["content"][0]["text"])
+        self.assertEqual(preflight["problem_id"], "Erdos.π")
+
+    def test_update_negative_cache_on_404_and_git_dirty_tree_refusal(self):
+        fp_rel = io.BytesIO(b"not found")
+        fp_tag = io.BytesIO(b"not found")
+        err_rel = urllib.error.HTTPError("https://api.github.com/repos/x/y/releases/latest", 404, "Not Found", {}, fp_rel)
+        err_tag = urllib.error.HTTPError("https://api.github.com/repos/x/y/tags?per_page=1", 404, "Not Found", {}, fp_tag)
+
+        def fake_404(url: str, timeout: float = 5.0):
+            if url.endswith("/releases/latest"):
+                raise err_rel
+            if url.endswith("/tags?per_page=1"):
+                raise err_tag
+            raise AssertionError(url)
+
+        with mock.patch.object(update_mod, "http_get_json", side_effect=fake_404):
+            res = check_for_update(db_path=self.db_path, repo="hawktalktech/lts-mcp")
+        self.assertTrue(fp_rel.closed)
+        self.assertTrue(fp_tag.closed)
+        self.assertFalse(res["update_available"])
+        self.assertFalse(res["checked"])
+        self.assertEqual(res["status"], "not_found")
+        self.assertIsInstance(res["checked_at"], int)
+
+        # Within 24h TTL, 404 negative cache prevents repeated HTTP calls
+        with mock.patch.object(update_mod, "http_get_json", side_effect=AssertionError("expected 24h negative cache")):
+            res_cached = check_for_update(db_path=self.db_path, repo="hawktalktech/lts-mcp")
+        self.assertEqual(res_cached, res)
+
+        # Editable git checkout: dirty worktree refusal, wrong origin refusal, clean ff-only pull
+        git_dir = Path(self.tmp.name) / "editable_repo"
+        (git_dir / ".git").mkdir(parents=True)
+
+        with mock.patch.object(
+            update_mod.subprocess,
+            "run",
+            return_value=mock.Mock(returncode=0, stdout=" M README.md\n", stderr=""),
+        ) as dirty_mock:
+            rc_dirty = run_self_update(repo="hawktalktech/lts-mcp", repo_dir=git_dir)
+        self.assertEqual(rc_dirty, 1)
+        self.assertEqual(dirty_mock.call_count, 1)
+
+        def fake_wrong_origin(cmd, **kwargs):
+            if cmd[:2] == ["git", "status"]:
+                return mock.Mock(returncode=0, stdout="", stderr="")
+            if cmd[:3] == ["git", "remote", "get-url"]:
+                return mock.Mock(returncode=0, stdout="https://github.com/evil/fork.git\n", stderr="")
+            raise AssertionError(f"unexpected command: {cmd}")
+
+        with mock.patch.object(update_mod.subprocess, "run", side_effect=fake_wrong_origin):
+            rc_origin = run_self_update(repo="hawktalktech/lts-mcp", repo_dir=git_dir)
+        self.assertEqual(rc_origin, 1)
+
+        seen_git_cmds: list[list[str]] = []
+
+        def fake_clean_pull(cmd, **kwargs):
+            seen_git_cmds.append(list(cmd))
+            if cmd[:2] == ["git", "status"]:
+                return mock.Mock(returncode=0, stdout="", stderr="")
+            if cmd[:3] == ["git", "remote", "get-url"]:
+                return mock.Mock(returncode=0, stdout="git@github.com:hawktalktech/lts-mcp.git\n", stderr="")
+            if cmd[:3] == ["git", "pull", "--ff-only"]:
+                return mock.Mock(returncode=0, stdout="", stderr="")
+            raise AssertionError(f"unexpected command: {cmd}")
+
+        with mock.patch.object(update_mod.subprocess, "run", side_effect=fake_clean_pull):
+            rc_ok = run_self_update(repo="hawktalktech/lts-mcp", repo_dir=git_dir)
+        self.assertEqual(rc_ok, 0)
+        self.assertEqual(seen_git_cmds[-1], ["git", "pull", "--ff-only", "origin", "main"])
+
+
+def shlex_quote(s: str) -> str:
+    import shlex
+
+    return shlex.quote(s)
 
 
 if __name__ == "__main__":

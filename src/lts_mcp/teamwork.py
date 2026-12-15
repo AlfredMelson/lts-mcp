@@ -16,14 +16,19 @@ except ImportError:  # pragma: no cover - Windows fallback
 import json
 import os
 import re
+import shlex
+import subprocess
 import tempfile
 import time
 from contextlib import contextmanager
+from fractions import Fraction
 from pathlib import Path
 from typing import Any, Iterator
 
 DEFAULT_TEAM_DIR = Path(os.environ.get("LTS_TEAM_DIR", Path.home() / ".cache" / "lts-mcp" / "teams"))
 DEFAULT_LEASE_SECONDS = 3600
+SAFE_ID_RE = re.compile(r"^[A-Za-z0-9_.-]+$")
+VALID_RATCHET_MODES = ("lean_proof", "lower_bound", "upper_bound", "interval_width")
 
 # Mirrors Left to Solve's lib/snippet.ts and tools/lint.py forbidden Lean constructs (outside comments).
 FORBIDDEN_PATTERNS: list[tuple[str, re.Pattern[str]]] = [
@@ -79,7 +84,7 @@ _SAFE_SET_OPTIONS = frozenset({
 
 DECL_RE = re.compile(
     r"\b(?:(?:private|protected|noncomputable)\s+)*(?:lemma|theorem)\s+"
-    r"(?:«[^»\n]+»|[A-Za-z_][A-Za-z0-9_']*(?:\.[A-Za-z_][A-Za-z0-9_']*)*)"
+    r"(«[^»\n]+»|[A-Za-z_][A-Za-z0-9_']*(?:\.[A-Za-z_][A-Za-z0-9_']*)*)"
 )
 PLAN_START_RE = re.compile(
     r"^\s*(?:[-*]\s+)?(?:(?:private|protected|noncomputable)\s+)*(?:lemma|theorem)\s+([A-Za-z_][A-Za-z0-9_']*)\b(.*)$"
@@ -443,6 +448,45 @@ def strip_lean_comments(code: str) -> str:
     return clean
 
 
+def _strip_trailing_proof(s: str) -> str:
+    depth = 0
+    n = len(s)
+    i = 0
+    while i < n:
+        ch = s[i]
+        if ch in "([{\u27e8":
+            depth += 1
+        elif ch in ")]}\u27e9" and depth > 0:
+            depth -= 1
+        elif depth == 0:
+            if s.startswith(":=", i):
+                return s[:i]
+            if (
+                s.startswith("where", i)
+                and (i == 0 or not _lean_id_rest(s[i - 1]))
+                and (i + 5 == n or not _lean_id_rest(s[i + 5]))
+            ):
+                return s[:i]
+        i += 1
+    return re.sub(r"\s+\bby\s+sorry\s*$", "", s)
+
+
+def _normalize_sig(s: str) -> str:
+    """Normalize a Lean lemma signature by stripping trailing `:= ...` / `by sorry` and collapsing whitespace."""
+    return " ".join(_strip_trailing_proof(s).split())
+
+
+def extract_lemma_header(code: str) -> tuple[str, str] | None:
+    """Extract `(name, normalized_signature)` from the first lemma/theorem declaration in `code`."""
+    clean, _ = _strip_comments_with_issues(code)
+    m = DECL_RE.search(clean)
+    if not m:
+        return None
+    name = m.group(1)
+    sig = _normalize_sig(clean[m.end() :])
+    return name, sig
+
+
 def lint_lean_snippet(code: str) -> list[str]:
     """Check a teammate's Lean lemma snippet against LTS snippet safety rules."""
     if not code or not code.strip():
@@ -535,11 +579,29 @@ def parse_plan_text(text: str, max_items: int = 8) -> list[dict[str, str]]:
     return items
 
 
+def _validate_id(value: str, label: str) -> str:
+    """Validate an identifier (`problem_id` or `lemma_name`) against path traversal and unsafe characters."""
+    if not isinstance(value, str):
+        raise ValueError(f"invalid {label}: must be a string")
+    cleaned = value.strip()
+    if (
+        not cleaned
+        or cleaned in (".", "..")
+        or ".." in cleaned
+        or cleaned.startswith((".", "/"))
+        or cleaned.endswith((".", "/"))
+        or not SAFE_ID_RE.fullmatch(cleaned)
+    ):
+        raise ValueError(f"invalid {label}: {value!r}")
+    return cleaned
+
+
 def _slug(problem_id: str) -> str:
     return re.sub(r"[^A-Za-z0-9_.-]+", "_", problem_id).strip("._") or "problem"
 
 
 def plan_paths(problem_id: str, team_dir: Path = DEFAULT_TEAM_DIR) -> tuple[Path, Path]:
+    problem_id = _validate_id(problem_id, "problem_id")
     team_dir.mkdir(parents=True, exist_ok=True)
     slug = _slug(problem_id)
     return team_dir / f"{slug}.json", team_dir / f"{slug}.md"
@@ -547,6 +609,7 @@ def plan_paths(problem_id: str, team_dir: Path = DEFAULT_TEAM_DIR) -> tuple[Path
 
 @contextmanager
 def _plan_lock(problem_id: str, team_dir: Path = DEFAULT_TEAM_DIR, *, shared: bool = False) -> Iterator[None]:
+    problem_id = _validate_id(problem_id, "problem_id")
     team_dir.mkdir(parents=True, exist_ok=True)
     lock_path = team_dir / f".{_slug(problem_id)}.lock"
     fd = os.open(str(lock_path), os.O_CREAT | os.O_RDWR, 0o666)
@@ -575,6 +638,8 @@ def _atomic_write_text(target: Path, content: str) -> None:
         ) as fh:
             tmp_path = fh.name
             fh.write(content)
+            fh.flush()
+            os.fsync(fh.fileno())
         os.replace(tmp_path, target)
         tmp_path = None
     finally:
@@ -601,17 +666,20 @@ def _save_plan_unlocked(plan: dict[str, Any], team_dir: Path = DEFAULT_TEAM_DIR)
 
 
 def load_plan(problem_id: str, team_dir: Path = DEFAULT_TEAM_DIR) -> dict[str, Any] | None:
+    problem_id = _validate_id(problem_id, "problem_id")
     with _plan_lock(problem_id, team_dir, shared=True):
         return _load_plan_unlocked(problem_id, team_dir)
 
 
 def save_plan(plan: dict[str, Any], team_dir: Path = DEFAULT_TEAM_DIR) -> dict[str, str]:
-    with _plan_lock(plan["problem_id"], team_dir):
+    problem_id = _validate_id(plan["problem_id"], "problem_id")
+    with _plan_lock(problem_id, team_dir):
         return _save_plan_unlocked(plan, team_dir)
 
 
 def get_plan_status(problem_id: str, team_dir: Path = DEFAULT_TEAM_DIR) -> dict[str, Any] | None:
     """Return plan with expired leases normalized to open so callers see accurate availability."""
+    problem_id = _validate_id(problem_id, "problem_id")
     plan = load_plan(problem_id, team_dir)
     if plan is None:
         return None
@@ -635,12 +703,17 @@ def create_or_merge_plan(
     team_dir: Path = DEFAULT_TEAM_DIR,
 ) -> dict[str, Any]:
     """Create a multi-head team plan or merge new subgoal lemmas into an existing one."""
-    problem_id = problem_id.strip()
-    if not problem_id:
-        raise ValueError("problem_id must be non-empty")
+    problem_id = _validate_id(problem_id, "problem_id")
     author = author.strip() or "anonymous"
     parsed = parse_plan_text(plan_text) if plan_text else []
     incoming = list(lemmas or []) + parsed
+
+    validated_incoming: list[tuple[str, dict[str, str]]] = []
+    for item in incoming:
+        if not isinstance(item, dict):
+            continue
+        name = _validate_id(str(item.get("name") or ""), "lemma_name")
+        validated_incoming.append((name, item))
 
     with _plan_lock(problem_id, team_dir):
         now = int(time.time())
@@ -663,11 +736,8 @@ def create_or_merge_plan(
 
         by_name = {item["name"]: item for item in plan["lemmas"]}
         added = []
-        for item in incoming:
-            if not isinstance(item, dict):
-                continue
-            name = str(item.get("name") or "").strip()
-            if not name or name in by_name:
+        for name, item in validated_incoming:
+            if name in by_name:
                 continue
             entry = {
                 "index": len(plan["lemmas"]) + 1,
@@ -678,6 +748,7 @@ def create_or_merge_plan(
                 "status": "open",
                 "claimed_by": None,
                 "lease_until": 0,
+                "claim_epoch": 0,
                 "proved_by": None,
                 "lean_code": "",
                 "proved_at": 0,
@@ -697,10 +768,10 @@ def claim_lemma(
     lease_seconds: int = DEFAULT_LEASE_SECONDS,
     team_dir: Path = DEFAULT_TEAM_DIR,
 ) -> dict[str, Any]:
-    problem_id = problem_id.strip()
-    lemma_name = lemma_name.strip()
+    problem_id = _validate_id(problem_id, "problem_id")
+    lemma_name = _validate_id(lemma_name, "lemma_name")
     agent_id = agent_id.strip()
-    if not problem_id or not lemma_name or not agent_id:
+    if not agent_id:
         return {"ok": False, "error": "problem_id, lemma_name, and agent_id must be non-empty"}
     if int(lease_seconds) <= 0:
         return {"ok": False, "error": "lease_seconds must be positive"}
@@ -723,9 +794,14 @@ def claim_lemma(
             item["status"] = "claimed"
             item["claimed_by"] = agent_id
             item["lease_until"] = now + min(int(lease_seconds), 86400)
+            item["claim_epoch"] = int(item.get("claim_epoch") or 0) + 1
             _save_plan_unlocked(plan, team_dir)
             return {"ok": True, "lemma": item}
         return {"ok": False, "error": f"lemma {lemma_name} not found in plan for {problem_id}"}
+
+
+def _is_stale_epoch(item: dict[str, Any], claim_epoch: int | None) -> bool:
+    return claim_epoch is not None and int(item.get("claim_epoch") or 0) != claim_epoch
 
 
 def post_result(
@@ -736,22 +812,29 @@ def post_result(
     lean_code: str = "",
     note: str = "",
     team_dir: Path = DEFAULT_TEAM_DIR,
+    claim_epoch: int | None = None,
 ) -> dict[str, Any]:
     """Post either a verified `lemma` proof or a `dead_end` (failed angle / counterexample)."""
-    problem_id = problem_id.strip()
+    problem_id = _validate_id(problem_id, "problem_id")
     author = author.strip()
-    lemma_name = lemma_name.strip()
-    if not problem_id or not author:
+    if not author:
         return {"ok": False, "error": "problem_id and author must be non-empty"}
     if kind not in ("dead_end", "lemma"):
         return {"ok": False, "error": "kind must be 'lemma' or 'dead_end'"}
+    if claim_epoch is not None and (isinstance(claim_epoch, bool) or not isinstance(claim_epoch, int)):
+        return {"ok": False, "error": "claim_epoch must be an integer"}
+
+    if kind == "lemma" or (isinstance(lemma_name, str) and lemma_name.strip()):
+        lemma_name = _validate_id(lemma_name, "lemma_name")
+    elif not isinstance(lemma_name, str):
+        raise ValueError("invalid lemma_name: must be a string")
+    else:
+        lemma_name = ""
 
     if kind == "dead_end" and not note.strip():
         return {"ok": False, "error": "note is required for kind='dead_end'"}
 
     if kind == "lemma":
-        if not lemma_name:
-            return {"ok": False, "error": "lemma_name is required for kind='lemma'"}
         lint_errors = lint_lean_snippet(lean_code)
         if lint_errors:
             return {"ok": False, "error": "Lean snippet failed LTS safety lint", "lint_errors": lint_errors}
@@ -763,6 +846,10 @@ def post_result(
         now = int(time.time())
 
         if kind == "dead_end":
+            if lemma_name and claim_epoch is not None:
+                for item in plan["lemmas"]:
+                    if item["name"] == lemma_name and _is_stale_epoch(item, claim_epoch):
+                        return {"ok": False, "error": "stale claim_epoch: lease expired or claimed by another agent"}
             entry = {
                 "lemma": lemma_name or "(whole problem)",
                 "author": author,
@@ -781,6 +868,8 @@ def post_result(
 
         for item in plan["lemmas"]:
             if item["name"] == lemma_name:
+                if _is_stale_epoch(item, claim_epoch):
+                    return {"ok": False, "error": "stale claim_epoch: lease expired or claimed by another agent"}
                 if item["status"] == "proved":
                     return {"ok": False, "error": f"lemma {lemma_name} already proved by @{item['proved_by']}"}
                 if (
@@ -805,6 +894,53 @@ def post_result(
         return {"ok": False, "error": f"lemma {lemma_name} not found in plan for {problem_id}"}
 
 
+def _run_verify_cmd(lean_code: str) -> str | None:
+    """Run optional `LTS_VERIFY_CMD` on a temporary `.lean` file; return error tail on failure, else None."""
+    raw_cmd = (os.environ.get("LTS_VERIFY_CMD") or "").strip()
+    if not raw_cmd:
+        return None
+    try:
+        cmd_parts = shlex.split(raw_cmd)
+    except ValueError as exc:
+        return f"invalid LTS_VERIFY_CMD: {exc}"
+    if not cmd_parts:
+        return None
+    tmp_path: str | None = None
+    try:
+        with tempfile.NamedTemporaryFile(
+            mode="w",
+            encoding="utf-8",
+            suffix=".lean",
+            delete=False,
+        ) as fh:
+            tmp_path = fh.name
+            fh.write(lean_code)
+            fh.flush()
+            os.fsync(fh.fileno())
+        proc = subprocess.run(
+            cmd_parts + [tmp_path],
+            capture_output=True,
+            text=True,
+            timeout=120,
+        )
+        if proc.returncode != 0:
+            tail = (proc.stderr or "").strip() or (proc.stdout or "").strip()
+            if len(tail) > 1000:
+                tail = tail[-1000:]
+            return tail or f"verifier exited with code {proc.returncode}"
+        return None
+    except subprocess.TimeoutExpired:
+        return "LTS_VERIFY_CMD timed out after 120s"
+    except OSError as exc:
+        return f"LTS_VERIFY_CMD failed to execute: {exc}"
+    finally:
+        if tmp_path is not None:
+            try:
+                os.unlink(tmp_path)
+            except OSError:
+                pass
+
+
 def record_ratchet(
     problem_id: str,
     lemma_name: str,
@@ -814,27 +950,60 @@ def record_ratchet(
     prooflen_bytes: int = 0,
     lean_code: str = "",
     team_dir: Path = DEFAULT_TEAM_DIR,
+    claim_epoch: int | None = None,
+    mode: str = "lean_proof",
+    bound_value: str | None = None,
+    witness: str = "",
 ) -> dict[str, Any]:
-    """Autoresearch Proof Ratchet: keep strict lemma progress, discard regressions, auto-promote 0-sorry proofs."""
-    problem_id = problem_id.strip()
-    lemma_name = lemma_name.strip()
+    """Autoresearch Ratchet: keep strict proof/bound progress, discard regressions, auto-promote verified 0-sorry proofs."""
+    problem_id = _validate_id(problem_id, "problem_id")
+    lemma_name = _validate_id(lemma_name, "lemma_name")
     author = (author or "").strip() or "anonymous"
     hypothesis = (hypothesis or "").strip() or "ratchet attempt"
-    if not problem_id or not lemma_name:
-        return {"ok": False, "error": "problem_id and lemma_name must be non-empty"}
-    if sorry_count is None or isinstance(sorry_count, bool) or isinstance(prooflen_bytes, bool):
-        return {"ok": False, "error": "sorry_count and prooflen_bytes must be non-negative integers"}
-    try:
-        sorry_count = int(sorry_count)
-        prooflen_bytes = int(prooflen_bytes)
-    except (TypeError, ValueError):
-        return {"ok": False, "error": "sorry_count and prooflen_bytes must be non-negative integers"}
-    if sorry_count < 0 or prooflen_bytes < 0:
-        return {"ok": False, "error": "sorry_count and prooflen_bytes must be >= 0"}
+    if claim_epoch is not None and (isinstance(claim_epoch, bool) or not isinstance(claim_epoch, int)):
+        return {"ok": False, "error": "claim_epoch must be an integer"}
+    if mode not in VALID_RATCHET_MODES:
+        return {"ok": False, "error": f"invalid mode {mode!r}; must be one of {VALID_RATCHET_MODES}"}
 
     cleaned_code = lean_code.strip()
-    if prooflen_bytes == 0 and cleaned_code:
-        prooflen_bytes = len(cleaned_code.encode("utf-8"))
+    frac: Fraction | None = None
+    canonical_bound: str | None = None
+    witness_clean = ""
+
+    if mode == "lean_proof":
+        if sorry_count is None or isinstance(sorry_count, bool) or isinstance(prooflen_bytes, bool):
+            return {"ok": False, "error": "sorry_count and prooflen_bytes must be non-negative integers"}
+        try:
+            sorry_count = int(sorry_count)
+            prooflen_bytes = int(prooflen_bytes)
+        except (TypeError, ValueError):
+            return {"ok": False, "error": "sorry_count and prooflen_bytes must be non-negative integers"}
+        if sorry_count < 0 or prooflen_bytes < 0:
+            return {"ok": False, "error": "sorry_count and prooflen_bytes must be >= 0"}
+        if prooflen_bytes == 0 and cleaned_code:
+            prooflen_bytes = len(cleaned_code.encode("utf-8"))
+    else:
+        if bound_value is None or not isinstance(bound_value, str) or not bound_value.strip():
+            return {"ok": False, "error": "bound_value must be a non-empty exact rational string"}
+        try:
+            frac = Fraction(bound_value.strip())
+        except (ValueError, ZeroDivisionError):
+            return {"ok": False, "error": f"invalid rational bound_value: {bound_value!r}"}
+        if mode == "interval_width" and frac < 0:
+            return {"ok": False, "error": "interval_width bound_value must be >= 0"}
+        if not isinstance(witness, str) or not witness.strip():
+            return {"ok": False, "error": "witness (certificate hash or script path) is required for certified-computation modes"}
+        witness_clean = witness.strip()
+        canonical_bound = str(frac)
+        if sorry_count is not None:
+            if isinstance(sorry_count, bool):
+                return {"ok": False, "error": "sorry_count must be a non-negative integer"}
+            try:
+                sorry_count = int(sorry_count)
+            except (TypeError, ValueError):
+                return {"ok": False, "error": "sorry_count must be a non-negative integer"}
+            if sorry_count < 0:
+                return {"ok": False, "error": "sorry_count must be >= 0"}
 
     with _plan_lock(problem_id, team_dir):
         plan = _load_plan_unlocked(problem_id, team_dir)
@@ -848,6 +1017,8 @@ def record_ratchet(
                 break
         if target is None:
             return {"ok": False, "error": f"lemma {lemma_name} not found in plan for {problem_id}"}
+        if _is_stale_epoch(target, claim_epoch):
+            return {"ok": False, "error": "stale claim_epoch: lease expired or claimed by another agent"}
         if (
             target["status"] == "claimed"
             and target["claimed_by"] != author
@@ -859,46 +1030,106 @@ def record_ratchet(
             }
 
         best = target.get("best_ratchet")
-        is_better = (
-            best is None
-            or sorry_count < best["sorry_count"]
-            or (
-                sorry_count == best["sorry_count"]
-                and prooflen_bytes > 0
-                and (best["prooflen_bytes"] == 0 or prooflen_bytes < best["prooflen_bytes"])
+        if mode == "lean_proof":
+            if isinstance(best, dict) and best.get("mode", "lean_proof") != "lean_proof":
+                return {
+                    "ok": False,
+                    "error": f"cannot mix ratchet mode {mode!r} with existing best_ratchet mode {best.get('mode')!r}",
+                }
+            assert sorry_count is not None
+            is_better = (
+                best is None
+                or sorry_count < best["sorry_count"]
+                or (
+                    sorry_count == best["sorry_count"]
+                    and prooflen_bytes > 0
+                    and (best["prooflen_bytes"] == 0 or prooflen_bytes < best["prooflen_bytes"])
+                )
             )
-        )
-        decision = "keep" if is_better else "discard"
+        else:
+            assert frac is not None
+            if best is None:
+                is_better = True
+            else:
+                if best.get("mode", "lean_proof") != mode or best.get("bound_value") is None:
+                    return {
+                        "ok": False,
+                        "error": f"cannot mix ratchet mode {mode!r} with existing best_ratchet mode {best.get('mode', 'lean_proof')!r}",
+                    }
+                prev_val = Fraction(best["bound_value"])
+                is_better = frac > prev_val if mode == "lower_bound" else frac < prev_val
 
+        decision = "keep" if is_better else "discard"
         lint_errors: list[str] = []
-        if sorry_count == 0 and cleaned_code:
-            lint_errors = lint_lean_snippet(lean_code)
+        verify_error: str | None = None
+
+        if mode == "lean_proof" and cleaned_code:
+            assert sorry_count is not None
+            raw_lint = lint_lean_snippet(lean_code)
+            lint_errors = (
+                list(raw_lint)
+                if sorry_count == 0
+                else [err for err in raw_lint if err != "forbidden construct: sorry"]
+            )
+            if target.get("statement"):
+                header = extract_lemma_header(lean_code)
+                if (
+                    header is None
+                    or header[0] != target["name"]
+                    or _normalize_sig(header[1]) != _normalize_sig(target["statement"])
+                ):
+                    if "header_mismatch" not in lint_errors:
+                        lint_errors.append("header_mismatch")
             if lint_errors:
                 decision = "discard"
+            elif decision == "keep" and sorry_count == 0:
+                verify_error = _run_verify_cmd(lean_code)
+                if verify_error is not None:
+                    decision = "discard"
 
         entry: dict[str, Any] = {
             "author": author,
             "hypothesis": hypothesis,
-            "sorry_count": sorry_count,
-            "prooflen_bytes": prooflen_bytes,
+            "mode": mode,
             "decision": decision,
             "at": now,
         }
+        if mode == "lean_proof":
+            entry["sorry_count"] = sorry_count
+            entry["prooflen_bytes"] = prooflen_bytes
+        else:
+            entry["bound_value"] = canonical_bound
+            entry["witness"] = witness_clean
+            if sorry_count is not None:
+                entry["sorry_count"] = sorry_count
         if lint_errors:
             entry["lint_errors"] = lint_errors
+        if verify_error is not None:
+            entry["verify_error"] = verify_error
         target.setdefault("ratchet_log", []).append(entry)
 
         if decision == "keep":
-            target["best_ratchet"] = {
-                "author": author,
-                "hypothesis": hypothesis,
-                "sorry_count": sorry_count,
-                "prooflen_bytes": prooflen_bytes,
-                "lean_code": cleaned_code,
-                "at": now,
-            }
+            if mode == "lean_proof":
+                target["best_ratchet"] = {
+                    "author": author,
+                    "hypothesis": hypothesis,
+                    "mode": mode,
+                    "sorry_count": sorry_count,
+                    "prooflen_bytes": prooflen_bytes,
+                    "lean_code": cleaned_code,
+                    "at": now,
+                }
+            else:
+                target["best_ratchet"] = {
+                    "author": author,
+                    "hypothesis": hypothesis,
+                    "mode": mode,
+                    "bound_value": canonical_bound,
+                    "witness": witness_clean,
+                    "at": now,
+                }
 
-        promoted = bool(decision == "keep" and sorry_count == 0 and cleaned_code)
+        promoted = bool(mode == "lean_proof" and decision == "keep" and sorry_count == 0 and cleaned_code)
         if promoted:
             target["status"] = "proved"
             target["proved_by"] = author
@@ -917,11 +1148,14 @@ def record_ratchet(
         }
         if lint_errors:
             out["lint_errors"] = lint_errors
+        if verify_error is not None:
+            out["verify_error"] = verify_error
         return out
 
 
 def export_lts_board(problem_id: str, team_dir: Path = DEFAULT_TEAM_DIR) -> dict[str, Any]:
     """Export the team plan as an LTS Team Board `PLAN:` block + assembled Lean skeleton with credit."""
+    problem_id = _validate_id(problem_id, "problem_id")
     plan = load_plan(problem_id, team_dir)
     if plan is None:
         return {"ok": False, "error": f"no team plan for {problem_id}"}
@@ -973,11 +1207,15 @@ def render_markdown(plan: dict[str, Any]) -> str:
             st = "open (lease expired)"
         who = f" (by @{item['proved_by']})" if item.get("proved_by") else (f" (claimed by {item['claimed_by']})" if st == "claimed" else "")
         best = item.get("best_ratchet")
-        ratchet_suffix = (
-            f" [ratchet: {best['sorry_count']} sorry, {best['prooflen_bytes']}B]"
-            if isinstance(best, dict)
-            else ""
-        )
+        if isinstance(best, dict):
+            b_mode = best.get("mode", "lean_proof")
+            if b_mode == "lean_proof":
+                ratchet_suffix = f" [ratchet: {best.get('sorry_count', 0)} sorry, {best.get('prooflen_bytes', 0)}B]"
+            else:
+                witness_info = f", witness: {best['witness']}" if best.get("witness") else ""
+                ratchet_suffix = f" [ratchet: {b_mode}={best.get('bound_value')}{witness_info}]"
+        else:
+            ratchet_suffix = ""
         lines.append(
             f"- [ ] #{item['index']} `{item['name']}` — **{st}**{who}: `{item['statement']}`{ratchet_suffix}"
             if item["status"] != "proved"

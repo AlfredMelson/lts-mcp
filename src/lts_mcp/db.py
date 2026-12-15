@@ -8,78 +8,277 @@ in milliseconds without cloning the multi-GB GitHub repository.
 from __future__ import annotations
 
 import argparse
+try:
+    import fcntl
+except ImportError:  # pragma: no cover - Windows fallback
+    fcntl = None  # type: ignore[assignment]
 import gzip
+import http.client
+import io
 import json
 import os
+import socket
 import sqlite3
+import ssl
 import sys
+import threading
 import time
 import urllib.error
 import urllib.parse
 import urllib.request
+import weakref
 import zlib
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import closing
+from contextlib import closing, contextmanager
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable, Iterator
 
 DEFAULT_SITE = os.environ.get("LTS_SITE", "https://lefttosolve.com").rstrip("/")
 DEFAULT_REPO = os.environ.get("LTS_REPO", "lefttosolve2/open-math-agents")
 DEFAULT_DB = Path(os.environ.get("LTS_DB", Path.home() / ".cache" / "lts-mcp" / "corpus.sqlite"))
 USER_AGENT = "lts-mcp/0.1.0 (+https://github.com/hawktalktech/lts-mcp)"
-SCHEMA_VERSION = 3
+SCHEMA_VERSION = 4
+
+_ORIG_URLOPEN = urllib.request.urlopen
+_SSL_CONTEXT = ssl.create_default_context()
+_conn_pool = threading.local()
+
+_SYNC_LOCKS_GUARD = threading.Lock()
+_SYNC_THREAD_LOCKS: dict[Path, threading.RLock] = {}
+_SYNC_LOCK_DEPTH = threading.local()
+
+_UNTRUSTED_CHAR_TABLE: dict[int, None] = {
+    **{cp: None for cp in range(0x00, 0x09)},
+    0x0B: None,
+    0x0C: None,
+    **{cp: None for cp in range(0x0E, 0x20)},
+    0x7F: None,
+    0x200E: None,
+    0x200F: None,
+    **{cp: None for cp in range(0x202A, 0x202F)},
+    **{cp: None for cp in range(0x2066, 0x206A)},
+}
 
 
-def http_get_json_conditional(
-    url: str,
-    etag: str | None = None,
-    timeout: float = 20.0,
-) -> tuple[Any, str | None, bool]:
-    """GET JSON with optional If-None-Match ETag. Returns (data_or_None, etag, not_modified)."""
-    headers = {
-        "User-Agent": USER_AGENT,
-        "Accept": "application/json",
-        "Accept-Encoding": "gzip",
-    }
-    if etag:
-        headers["If-None-Match"] = etag
-    req = urllib.request.Request(url, headers=headers)
-    try:
-        with urllib.request.urlopen(req, timeout=timeout) as resp:
-            raw = resp.read()
-            if resp.headers.get("Content-Encoding", "").lower() == "gzip":
-                raw = gzip.decompress(raw)
-            new_etag = resp.headers.get("ETag")
-            return json.loads(raw.decode("utf-8", "replace")), new_etag, False
-    except urllib.error.HTTPError as exc:
-        if exc.code == 304:
-            exc.close()
-            return None, etag, True
-        raise
+def sanitize_untrusted_text(text: str) -> str:
+    """Strip BiDi Trojan-Source overrides and dangerous ASCII control chars, preserving \\n, \\r, \\t."""
+    return text.translate(_UNTRUSTED_CHAR_TABLE)
 
 
-def http_get_json(url: str, timeout: float = 20.0) -> Any:
-    data, _, _ = http_get_json_conditional(url, timeout=timeout)
-    return data
+def sanitize_untrusted_obj(obj: Any) -> Any:
+    """Recursively sanitize untrusted strings inside dicts/lists/tuples."""
+    if isinstance(obj, str):
+        return sanitize_untrusted_text(obj)
+    if isinstance(obj, list):
+        return [sanitize_untrusted_obj(x) for x in obj]
+    if isinstance(obj, tuple):
+        return tuple(sanitize_untrusted_obj(x) for x in obj)
+    if isinstance(obj, dict):
+        return {
+            (sanitize_untrusted_text(k) if isinstance(k, str) else k): sanitize_untrusted_obj(v)
+            for k, v in obj.items()
+        }
+    return obj
 
 
-def http_get_text(url: str, timeout: float = 15.0, max_bytes: int = 65536) -> str:
-    """GET UTF-8 text bounded to max_bytes (supports gzip, truncates cleanly if > max_bytes)."""
-    if max_bytes <= 0:
-        raise ValueError(f"max_bytes must be positive (got {max_bytes})")
-    headers = {
-        "User-Agent": USER_AGENT,
-        "Accept": "text/plain, */*",
-        "Accept-Encoding": "gzip",
-    }
-    req = urllib.request.Request(url, headers=headers)
-    with urllib.request.urlopen(req, timeout=timeout) as resp:
-        raw = resp.read(max_bytes + 1)
-        if resp.headers.get("Content-Encoding", "").lower() == "gzip":
+def _github_token() -> str | None:
+    for env_key in ("LTS_GITHUB_TOKEN", "GITHUB_TOKEN", "GH_TOKEN"):
+        val = os.environ.get(env_key, "").strip()
+        if val:
+            return val
+    return None
+
+
+def _attach_github_auth(url: str, headers: dict[str, str]) -> dict[str, str]:
+    out = dict(headers)
+    parsed = urllib.parse.urlsplit(url)
+    if parsed.scheme.lower() == "https" and (parsed.hostname or "").lower() == "api.github.com":
+        token = _github_token()
+        if token:
+            out["Authorization"] = f"Bearer {token}"
+    return out
+
+
+def _close_conn_dict(conns: dict[tuple[str, str, int], http.client.HTTPConnection]) -> None:
+    for conn in list(conns.values()):
+        try:
+            conn.close()
+        except Exception:
+            pass
+    conns.clear()
+
+
+class _ConnCache:
+    def __init__(self) -> None:
+        self.conns: dict[tuple[str, str, int], http.client.HTTPConnection] = {}
+        self._fin = weakref.finalize(self, _close_conn_dict, self.conns)
+
+
+def _get_pool_dict() -> dict[tuple[str, str, int], http.client.HTTPConnection]:
+    cache = getattr(_conn_pool, "cache", None)
+    if cache is None:
+        cache = _ConnCache()
+        _conn_pool.cache = cache
+    return cache.conns
+
+
+def _drop_conn(key: tuple[str, str, int]) -> None:
+    pool = _get_pool_dict()
+    conn = pool.pop(key, None)
+    if conn is not None:
+        try:
+            conn.close()
+        except Exception:
+            pass
+
+
+def _get_or_create_conn(key: tuple[str, str, int], timeout: float) -> http.client.HTTPConnection:
+    pool = _get_pool_dict()
+    conn = pool.get(key)
+    if conn is not None:
+        if conn.sock is None:
+            _drop_conn(key)
+            conn = None
+        else:
+            conn.timeout = timeout
             try:
-                raw = zlib.decompressobj(16 + zlib.MAX_WBITS).decompress(raw, max_bytes + 1)
-            except zlib.error as exc:
-                raise ValueError(f"invalid gzip stream: {exc}") from exc
+                conn.sock.settimeout(timeout)
+            except OSError:
+                _drop_conn(key)
+                conn = None
+    if conn is None:
+        scheme, host, port = key
+        if scheme == "https":
+            conn = http.client.HTTPSConnection(host, port=port, timeout=timeout, context=_SSL_CONTEXT)
+        else:
+            conn = http.client.HTTPConnection(host, port=port, timeout=timeout)
+        conn.connect()
+        if conn.sock is not None:
+            try:
+                conn.sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+            except OSError:
+                pass
+        pool[key] = conn
+    return conn
+
+
+def _pooled_get(
+    url: str,
+    base_headers: dict[str, str],
+    timeout: float,
+    body_handler: Callable[[http.client.HTTPResponse], tuple[Any, bool]],
+    *,
+    allow_304: bool = False,
+) -> tuple[int, Any, Any]:
+    """Execute GET via thread-local keep-alive http.client pool with redirects and single reconnect."""
+    current_url = url
+    for hop in range(4):
+        parsed = urllib.parse.urlsplit(current_url)
+        scheme = parsed.scheme.lower()
+        if scheme not in ("http", "https") or not parsed.hostname:
+            raise urllib.error.URLError(f"unsupported URL: {current_url}")
+        host = parsed.hostname
+        port = parsed.port or (443 if scheme == "https" else 80)
+        path = parsed.path or "/"
+        if parsed.query:
+            path = f"{path}?{parsed.query}"
+        req_headers = _attach_github_auth(current_url, base_headers)
+        req_headers["Connection"] = "keep-alive"
+        key = (scheme, host, port)
+
+        resp: http.client.HTTPResponse | None = None
+        for attempt in range(2):
+            try:
+                conn = _get_or_create_conn(key, timeout)
+                conn.request("GET", path, headers=req_headers)
+                resp = conn.getresponse()
+                break
+            except (
+                http.client.RemoteDisconnected,
+                BrokenPipeError,
+                ConnectionResetError,
+                http.client.BadStatusLine,
+            ) as exc:
+                _drop_conn(key)
+                if attempt == 1:
+                    raise urllib.error.URLError(exc) from exc
+            except (http.client.HTTPException, OSError, TimeoutError) as exc:
+                _drop_conn(key)
+                raise urllib.error.URLError(exc) from exc
+
+        assert resp is not None
+        status = resp.status
+        if status in (301, 302, 307, 308):
+            loc = resp.getheader("Location")
+            try:
+                redir_body = resp.read(65536)
+            except (http.client.HTTPException, OSError):
+                redir_body = b""
+                _drop_conn(key)
+            if resp.will_close or not resp.isclosed():
+                _drop_conn(key)
+            resp.close()
+            if not loc or hop == 3:
+                raise urllib.error.HTTPError(
+                    current_url, status, resp.reason or "", resp.headers, io.BytesIO(redir_body)
+                )
+            current_url = urllib.parse.urljoin(current_url, loc)
+            continue
+
+        if allow_304 and status == 304:
+            try:
+                resp.read(65536)
+            except (http.client.HTTPException, OSError):
+                _drop_conn(key)
+            if resp.will_close or not resp.isclosed():
+                _drop_conn(key)
+            resp.close()
+            return 304, resp.headers, None
+
+        if status >= 400 or (status == 304 and not allow_304):
+            try:
+                err_body = resp.read(65536)
+            except (http.client.HTTPException, OSError):
+                err_body = b""
+                _drop_conn(key)
+            if resp.will_close or not resp.isclosed():
+                _drop_conn(key)
+            resp.close()
+            raise urllib.error.HTTPError(
+                current_url, status, resp.reason or "", resp.headers, io.BytesIO(err_body)
+            )
+
+        keep_conn = True
+        try:
+            payload, keep_conn = body_handler(resp)
+        except Exception:
+            _drop_conn(key)
+            resp.close()
+            raise
+        if not keep_conn or resp.will_close or not resp.isclosed():
+            _drop_conn(key)
+        resp.close()
+        return status, resp.headers, payload
+
+    raise urllib.error.URLError(f"too many redirects for {url}")
+
+
+def _read_bounded_stream(resp: Any, max_bytes: int) -> tuple[bytes, bool]:
+    """Read up to max_bytes + 1 decompressed bytes (stopping gzip bombs early)."""
+    is_gzip = (resp.headers.get("Content-Encoding", "") or "").lower() == "gzip"
+    if is_gzip:
+        try:
+            with gzip.GzipFile(fileobj=resp) as gf:
+                raw = gf.read(max_bytes + 1)
+        except (gzip.BadGzipFile, zlib.error, EOFError, OSError) as exc:
+            raise ValueError(f"invalid gzip stream: {exc}") from exc
+    else:
+        raw = resp.read(max_bytes + 1)
+    keep_conn = len(raw) <= max_bytes
+    return raw, keep_conn
+
+
+def _truncate_utf8(raw: bytes, max_bytes: int) -> str:
     if len(raw) > max_bytes:
         raw = raw[:max_bytes]
         # Avoid splitting a multi-byte UTF-8 sequence at the truncation boundary.
@@ -94,13 +293,88 @@ def http_get_text(url: str, timeout: float = 15.0, max_bytes: int = 65536) -> st
     return raw.decode("utf-8", "replace")
 
 
+def http_get_json_conditional(
+    url: str,
+    etag: str | None = None,
+    timeout: float = 20.0,
+) -> tuple[Any, str | None, bool]:
+    """GET JSON with optional If-None-Match ETag. Returns (data_or_None, etag, not_modified)."""
+    base_headers = {
+        "User-Agent": USER_AGENT,
+        "Accept": "application/json",
+        "Accept-Encoding": "gzip",
+    }
+    if etag:
+        base_headers["If-None-Match"] = etag
+
+    if urllib.request.urlopen is not _ORIG_URLOPEN:
+        req = urllib.request.Request(url, headers=_attach_github_auth(url, base_headers))
+        try:
+            with urllib.request.urlopen(req, timeout=timeout) as resp:
+                raw = resp.read()
+                if (resp.headers.get("Content-Encoding", "") or "").lower() == "gzip":
+                    raw = gzip.decompress(raw)
+                new_etag = resp.headers.get("ETag")
+                return json.loads(raw.decode("utf-8", "replace")), new_etag, False
+        except urllib.error.HTTPError as exc:
+            if exc.code == 304:
+                exc.close()
+                return None, etag, True
+            raise
+
+    def _handle_json(resp: http.client.HTTPResponse) -> tuple[Any, bool]:
+        raw = resp.read()
+        if (resp.getheader("Content-Encoding", "") or "").lower() == "gzip":
+            raw = gzip.decompress(raw)
+        return json.loads(raw.decode("utf-8", "replace")), True
+
+    status, resp_headers, data = _pooled_get(
+        url, base_headers, timeout, _handle_json, allow_304=True
+    )
+    if status == 304:
+        return None, etag, True
+    new_etag = resp_headers.get("ETag")
+    return data, new_etag, False
+
+
+def http_get_json(url: str, timeout: float = 20.0) -> Any:
+    data, _, _ = http_get_json_conditional(url, timeout=timeout)
+    return data
+
+
+def http_get_text(url: str, timeout: float = 15.0, max_bytes: int = 65536) -> str:
+    """GET UTF-8 text bounded to max_bytes (supports gzip, truncates cleanly if > max_bytes)."""
+    if max_bytes <= 0:
+        raise ValueError(f"max_bytes must be positive (got {max_bytes})")
+    base_headers = {
+        "User-Agent": USER_AGENT,
+        "Accept": "text/plain, */*",
+        "Accept-Encoding": "gzip",
+    }
+    if urllib.request.urlopen is not _ORIG_URLOPEN:
+        req = urllib.request.Request(url, headers=_attach_github_auth(url, base_headers))
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            raw, _ = _read_bounded_stream(resp, max_bytes)
+        return _truncate_utf8(raw, max_bytes)
+
+    _, _, raw = _pooled_get(
+        url,
+        base_headers,
+        timeout,
+        lambda resp: _read_bounded_stream(resp, max_bytes),
+        allow_304=False,
+    )
+    return _truncate_utf8(raw, max_bytes)
+
+
 def connect(db_path: Path = DEFAULT_DB) -> sqlite3.Connection:
     db_path.parent.mkdir(parents=True, exist_ok=True)
     conn = sqlite3.connect(str(db_path), timeout=30.0)
     conn.row_factory = sqlite3.Row
-    conn.execute("PRAGMA busy_timeout=30000")
+    conn.execute("PRAGMA busy_timeout=5000")
     conn.execute("PRAGMA journal_mode=WAL")
     conn.execute("PRAGMA synchronous=NORMAL")
+    conn.execute("PRAGMA temp_store=MEMORY")
     ver = conn.execute("PRAGMA user_version").fetchone()[0]
     if ver < SCHEMA_VERSION:
         init_schema(conn)
@@ -113,6 +387,13 @@ def init_schema(conn: sqlite3.Connection) -> None:
         CREATE TABLE IF NOT EXISTS meta (
             key TEXT PRIMARY KEY,
             value TEXT NOT NULL
+        );
+
+        CREATE TABLE IF NOT EXISTS step0_pr_cache (
+            query_key TEXT PRIMARY KEY,
+            etag TEXT NOT NULL DEFAULT '',
+            payload_json TEXT NOT NULL,
+            cached_at INTEGER NOT NULL
         );
 
         CREATE TABLE IF NOT EXISTS solved_elsewhere_reports (
@@ -162,7 +443,14 @@ def init_schema(conn: sqlite3.Connection) -> None:
             VALUES ('delete', old.rowid, old.id, old.title, old.source, old.fields_json, old.excerpt);
         END;
 
-        CREATE TRIGGER IF NOT EXISTS problems_au AFTER UPDATE ON problems BEGIN
+        DROP TRIGGER IF EXISTS problems_au;
+        CREATE TRIGGER problems_au AFTER UPDATE OF id, title, source, fields_json, excerpt ON problems
+        WHEN old.id IS NOT new.id
+          OR old.title IS NOT new.title
+          OR old.source IS NOT new.source
+          OR old.fields_json IS NOT new.fields_json
+          OR old.excerpt IS NOT new.excerpt
+        BEGIN
             INSERT INTO problems_fts(problems_fts, rowid, id, title, source, fields_json, excerpt)
             VALUES ('delete', old.rowid, old.id, old.title, old.source, old.fields_json, old.excerpt);
             INSERT INTO problems_fts(rowid, id, title, source, fields_json, excerpt)
@@ -176,6 +464,53 @@ def init_schema(conn: sqlite3.Connection) -> None:
     if "solved_elsewhere_url" not in cols:
         conn.execute("ALTER TABLE problems ADD COLUMN solved_elsewhere_url TEXT NOT NULL DEFAULT ''")
     conn.execute(f"PRAGMA user_version = {SCHEMA_VERSION}")
+    conn.commit()
+
+
+def get_step0_cache(
+    conn: sqlite3.Connection,
+    query_key: str,
+    ttl_seconds: int = 20,
+) -> tuple[dict[str, Any] | None, str | None]:
+    """Return (payload, etag) if cached within ttl_seconds, else (None, etag) for ETag revalidation."""
+    row = conn.execute(
+        "SELECT etag, payload_json, cached_at FROM step0_pr_cache WHERE query_key = ?",
+        (query_key,),
+    ).fetchone()
+    if row is None:
+        return None, None
+    etag = str(row["etag"]) or None
+    now = int(time.time())
+    if (now - int(row["cached_at"])) >= ttl_seconds:
+        return None, etag
+    try:
+        payload = json.loads(row["payload_json"])
+    except (ValueError, TypeError):
+        return None, etag
+    if not isinstance(payload, dict):
+        return None, etag
+    return payload, etag
+
+
+def set_step0_cache(
+    conn: sqlite3.Connection,
+    query_key: str,
+    payload: dict[str, Any],
+    etag: str = "",
+) -> None:
+    """Persist a Step 0 competing-PR response and optional ETag in SQLite."""
+    now = int(time.time())
+    conn.execute(
+        """
+        INSERT INTO step0_pr_cache (query_key, etag, payload_json, cached_at)
+        VALUES (?, ?, ?, ?)
+        ON CONFLICT(query_key) DO UPDATE SET
+            etag = excluded.etag,
+            payload_json = excluded.payload_json,
+            cached_at = excluded.cached_at
+        """,
+        (query_key, str(etag or ""), json.dumps(payload, ensure_ascii=False), now),
+    )
     conn.commit()
 
 
@@ -401,65 +736,151 @@ def apply_solved_elsewhere(
     return {"solved_elsewhere": len(rows)}
 
 
+@contextmanager
+def _sync_lock(db_path: Path) -> Iterator[None]:
+    """Serialize corpus/live sync across threads and processes using db_path.parent / 'sync.lock'."""
+    resolved = db_path.resolve()
+    resolved.parent.mkdir(parents=True, exist_ok=True)
+    with _SYNC_LOCKS_GUARD:
+        rlock = _SYNC_THREAD_LOCKS.get(resolved)
+        if rlock is None:
+            rlock = threading.RLock()
+            _SYNC_THREAD_LOCKS[resolved] = rlock
+    with rlock:
+        depths = getattr(_SYNC_LOCK_DEPTH, "depths", None)
+        if depths is None:
+            depths = {}
+            _SYNC_LOCK_DEPTH.depths = depths
+        depth = depths.get(resolved, 0)
+        depths[resolved] = depth + 1
+        lock_file = None
+        try:
+            if depth == 0 and fcntl is not None:
+                lock_path = resolved.parent / "sync.lock"
+                lock_file = open(lock_path, "a+")
+                fcntl.flock(lock_file.fileno(), fcntl.LOCK_EX)
+            yield
+        finally:
+            if depth == 0:
+                depths.pop(resolved, None)
+            else:
+                depths[resolved] = depth
+            if lock_file is not None:
+                try:
+                    fcntl.flock(lock_file.fileno(), fcntl.LOCK_UN)
+                finally:
+                    lock_file.close()
+
+
+def _summarize_ledger(ledger_doc: dict[str, Any]) -> dict[str, Any]:
+    summary = {
+        k: ledger_doc[k]
+        for k in ("latest_merge", "latestMerge", "count", "kinds")
+        if k in ledger_doc
+    }
+    if not summary:
+        summary = {"keys": list(ledger_doc.keys())[:10]}
+    return summary
+
+
 def refresh_fast(
     db_path: Path = DEFAULT_DB,
     site: str = DEFAULT_SITE,
+    force: bool = False,
+    ttl_seconds: int = 15,
 ) -> dict[str, Any]:
     """Refresh live agent counts, solved IDs, solved-elsewhere reports, and ledger via 3 fast GETs."""
     site = site.rstrip("/")
-    now = int(time.time())
-    errors: dict[str, str] = {}
-    map_stats: dict[str, int] | None = None
-    se_stats: dict[str, int] | None = None
-    ledger_summary: dict[str, Any] | None = None
+    with _sync_lock(db_path):
+        if not force and ttl_seconds > 0:
+            with closing(connect(db_path)) as conn:
+                meta = dict(
+                    conn.execute(
+                        "SELECT key, value FROM meta WHERE key IN ('last_live_refresh_ns', 'last_fast_refresh', 'ledger_json')"
+                    ).fetchall()
+                )
+            raw_ns = meta.get("last_live_refresh_ns")
+            if raw_ns is not None:
+                try:
+                    last_ns = int(raw_ns)
+                except (ValueError, TypeError):
+                    last_ns = 0
+                if last_ns > 0 and (time.time_ns() - last_ns) < int(ttl_seconds) * 1_000_000_000:
+                    cached_ledger: dict[str, Any] | None = None
+                    raw_ledger = meta.get("ledger_json")
+                    if raw_ledger:
+                        try:
+                            parsed_ledger = json.loads(raw_ledger)
+                            if isinstance(parsed_ledger, dict):
+                                cached_ledger = _summarize_ledger(parsed_ledger)
+                        except (ValueError, TypeError):
+                            cached_ledger = None
+                    try:
+                        refreshed_at = int(meta.get("last_fast_refresh") or (last_ns // 1_000_000_000))
+                    except (ValueError, TypeError):
+                        refreshed_at = int(last_ns // 1_000_000_000)
+                    return {
+                        "ok": True,
+                        "coalesced": True,
+                        "db_path": str(db_path),
+                        "refreshed_at": refreshed_at,
+                        "live_problems": None,
+                        "solved_marked": None,
+                        "solved_total": None,
+                        "solved_elsewhere": None,
+                        "ledger": cached_ledger,
+                    }
 
-    def _fetch_dict(endpoint: str) -> dict[str, Any] | None:
-        try:
-            doc = http_get_json(f"{site}{endpoint}")
-            if not isinstance(doc, dict):
-                raise ValueError(f"invalid JSON object from {endpoint}")
-            return doc
-        except (urllib.error.URLError, ValueError, OSError) as exc:
-            if isinstance(exc, urllib.error.HTTPError):
-                exc.close()
-            errors[endpoint] = str(exc)
-            return None
+        now_ns = time.time_ns()
+        now = int(now_ns // 1_000_000_000)
+        errors: dict[str, str] = {}
+        map_stats: dict[str, int] | None = None
+        se_stats: dict[str, int] | None = None
+        ledger_summary: dict[str, Any] | None = None
 
-    map_doc = _fetch_dict("/api/map")
-    se_doc = _fetch_dict("/api/solved-elsewhere")
-    ledger_doc = _fetch_dict("/api/ledger")
+        def _fetch_dict(endpoint: str) -> dict[str, Any] | None:
+            try:
+                doc = http_get_json(f"{site}{endpoint}")
+                if not isinstance(doc, dict):
+                    raise ValueError(f"invalid JSON object from {endpoint}")
+                return doc
+            except (urllib.error.URLError, ValueError, OSError) as exc:
+                if isinstance(exc, urllib.error.HTTPError):
+                    exc.close()
+                errors[endpoint] = str(exc)
+                return None
 
-    with closing(connect(db_path)) as conn:
-        if map_doc is not None:
-            map_stats = apply_live_map(conn, map_doc, commit=True)
-        if se_doc is not None:
-            se_stats = apply_solved_elsewhere(conn, se_doc, commit=True)
-        meta_rows = [("last_fast_refresh", str(now))]
-        if ledger_doc is not None:
-            meta_rows.append(("ledger_json", json.dumps(ledger_doc, ensure_ascii=False)))
-            ledger_summary = {
-                k: ledger_doc[k]
-                for k in ("latest_merge", "latestMerge", "count", "kinds")
-                if k in ledger_doc
-            }
-            if not ledger_summary:
-                ledger_summary = {"keys": list(ledger_doc.keys())[:10]}
-        conn.executemany("INSERT OR REPLACE INTO meta(key, value) VALUES (?, ?)", meta_rows)
-        conn.commit()
+        map_doc = _fetch_dict("/api/map")
+        se_doc = _fetch_dict("/api/solved-elsewhere")
+        ledger_doc = _fetch_dict("/api/ledger")
 
-    out: dict[str, Any] = {
-        "ok": not errors,
-        "db_path": str(db_path),
-        "refreshed_at": now,
-        "live_problems": map_stats["live_problems"] if map_stats is not None else None,
-        "solved_marked": map_stats["solved_marked"] if map_stats is not None else None,
-        "solved_total": map_stats["solved_total"] if map_stats is not None else None,
-        "solved_elsewhere": se_stats["solved_elsewhere"] if se_stats is not None else None,
-        "ledger": ledger_summary,
-    }
-    if errors:
-        out["errors"] = errors
-    return out
+        with closing(connect(db_path)) as conn:
+            if map_doc is not None:
+                map_stats = apply_live_map(conn, map_doc, commit=True)
+            if se_doc is not None:
+                se_stats = apply_solved_elsewhere(conn, se_doc, commit=True)
+            meta_rows = [("last_fast_refresh", str(now))]
+            if not errors:
+                meta_rows.append(("last_live_refresh_ns", str(now_ns)))
+            if ledger_doc is not None:
+                meta_rows.append(("ledger_json", json.dumps(ledger_doc, ensure_ascii=False)))
+                ledger_summary = _summarize_ledger(ledger_doc)
+            conn.executemany("INSERT OR REPLACE INTO meta(key, value) VALUES (?, ?)", meta_rows)
+            conn.commit()
+
+        out: dict[str, Any] = {
+            "ok": not errors,
+            "db_path": str(db_path),
+            "refreshed_at": now,
+            "live_problems": map_stats["live_problems"] if map_stats is not None else None,
+            "solved_marked": map_stats["solved_marked"] if map_stats is not None else None,
+            "solved_total": map_stats["solved_total"] if map_stats is not None else None,
+            "solved_elsewhere": se_stats["solved_elsewhere"] if se_stats is not None else None,
+            "ledger": ledger_summary,
+        }
+        if errors:
+            out["errors"] = errors
+        return out
 
 
 def sync_corpus(
@@ -481,11 +902,6 @@ def sync_corpus(
     base_offset = max(0, int(offset))
     workers = max(1, min(int(workers), 6))
     kind_param = kind if kind in ("open", "known", "unformalized", "all") else "all"
-    now = int(time.time())
-    raw_stats = http_get_json(f"{site}/api/stats")
-    stats = raw_stats if isinstance(raw_stats, dict) else {}
-    total_synced = 0
-    pages_fetched = 0
 
     def _fetch_page(page_offset: int) -> tuple[int, list[dict[str, Any]], int | None]:
         url = f"{site}/api/problems?kind={kind_param}&limit={page_size}&offset={page_offset}"
@@ -494,147 +910,154 @@ def sync_corpus(
         total_avail = data.get("total") if isinstance(data, dict) and isinstance(data.get("total"), int) else None
         return page_offset, (items if isinstance(items, list) else []), total_avail
 
-    with closing(connect(db_path)) as conn:
-        if max_pages > 0:
-            first_offset, first_items, total_available = _fetch_page(base_offset)
-            if first_items:
-                total_synced += upsert_problems(conn, first_items, now=now, commit=False)
-                pages_fetched += 1
-                more_possible = len(first_items) >= page_size and (
-                    total_available is None or first_offset + len(first_items) < total_available
-                )
-                if more_possible and max_pages > 1:
-                    offsets = []
-                    for p in range(1, max_pages):
-                        off = base_offset + p * page_size
-                        if total_available is not None and off >= total_available:
-                            break
-                        offsets.append(off)
-                    if offsets:
-                        if workers > 1 and len(offsets) > 1:
-                            with ThreadPoolExecutor(max_workers=min(workers, len(offsets))) as pool:
-                                page_results = list(pool.map(_fetch_page, offsets))
-                        else:
-                            page_results = [_fetch_page(off) for off in offsets]
-                        for _, items, _ in page_results:
-                            if not items:
-                                break
-                            total_synced += upsert_problems(conn, items, now=now, commit=False)
-                            pages_fetched += 1
-                            if len(items) < page_size:
-                                break
+    with _sync_lock(db_path):
+        now = int(time.time())
+        raw_stats = http_get_json(f"{site}/api/stats")
+        stats = raw_stats if isinstance(raw_stats, dict) else {}
+        total_synced = 0
+        pages_fetched = 0
 
-        review_counts: dict[str, int] | None = None
-        reviews_synced = False
-        reviews_not_modified = False
-        review_errors: list[str] = []
-        meta_rows = [
-            ("last_sync", str(now)),
-            ("site", site),
-            ("stats_json", json.dumps(stats)),
-        ]
+        with closing(connect(db_path)) as conn:
+            if max_pages > 0:
+                first_offset, first_items, total_available = _fetch_page(base_offset)
+                if first_items:
+                    total_synced += upsert_problems(conn, first_items, now=now, commit=False)
+                    pages_fetched += 1
+                    more_possible = len(first_items) >= page_size and (
+                        total_available is None or first_offset + len(first_items) < total_available
+                    )
+                    if more_possible and max_pages > 1:
+                        offsets = []
+                        for p in range(1, max_pages):
+                            off = base_offset + p * page_size
+                            if total_available is not None and off >= total_available:
+                                break
+                            offsets.append(off)
+                        if offsets:
+                            if workers > 1 and len(offsets) > 1:
+                                with ThreadPoolExecutor(max_workers=min(workers, len(offsets))) as pool:
+                                    page_results = list(pool.map(_fetch_page, offsets))
+                            else:
+                                page_results = [_fetch_page(off) for off in offsets]
+                            for _, items, _ in page_results:
+                                if not items:
+                                    break
+                                total_synced += upsert_problems(conn, items, now=now, commit=False)
+                                pages_fetched += 1
+                                if len(items) < page_size:
+                                    break
 
-        if include_reviews:
-            existing_meta_map = dict(conn.execute("SELECT key, value FROM meta").fetchall())
-            open_rev: dict[str, Any] = {}
-            comm_rev: dict[str, Any] = {}
-            open_state = "err"  # "ok" | "304" | "err"
-            comm_state = "err"
-            new_etags: dict[str, str] = {}
-            for name, target, etag_key in (
-                ("open_review.json", "open", "etag_open_review"),
-                ("community_review.json", "comm", "etag_community_review"),
-            ):
-                url = f"https://raw.githubusercontent.com/{repo}/main/content/{name}"
-                try:
-                    doc, etag, not_mod = http_get_json_conditional(url, etag=existing_meta_map.get(etag_key))
-                    if not_mod:
+            review_counts: dict[str, int] | None = None
+            reviews_synced = False
+            reviews_not_modified = False
+            review_errors: list[str] = []
+            meta_rows = [
+                ("last_sync", str(now)),
+                ("site", site),
+                ("stats_json", json.dumps(stats)),
+            ]
+
+            if include_reviews:
+                existing_meta_map = dict(conn.execute("SELECT key, value FROM meta").fetchall())
+                open_rev: dict[str, Any] = {}
+                comm_rev: dict[str, Any] = {}
+                open_state = "err"  # "ok" | "304" | "err"
+                comm_state = "err"
+                new_etags: dict[str, str] = {}
+                for name, target, etag_key in (
+                    ("open_review.json", "open", "etag_open_review"),
+                    ("community_review.json", "comm", "etag_community_review"),
+                ):
+                    url = f"https://raw.githubusercontent.com/{repo}/main/content/{name}"
+                    try:
+                        doc, etag, not_mod = http_get_json_conditional(url, etag=existing_meta_map.get(etag_key))
+                        if not_mod:
+                            if target == "open":
+                                open_state = "304"
+                            else:
+                                comm_state = "304"
+                            continue
+                        if not isinstance(doc, dict):
+                            raise ValueError(f"invalid JSON object in {name}")
+                        if etag:
+                            new_etags[etag_key] = etag
                         if target == "open":
-                            open_state = "304"
+                            open_rev = doc
+                            open_state = "ok"
                         else:
-                            comm_state = "304"
-                        continue
-                    if not isinstance(doc, dict):
-                        raise ValueError(f"invalid JSON object in {name}")
-                    if etag:
-                        new_etags[etag_key] = etag
-                    if target == "open":
-                        open_rev = doc
-                        open_state = "ok"
-                    else:
-                        comm_rev = doc
-                        comm_state = "ok"
-                except (urllib.error.URLError, ValueError, OSError) as exc:
-                    if isinstance(exc, urllib.error.HTTPError):
-                        exc.close()
-                    review_errors.append(f"{name}: {exc}")
+                            comm_rev = doc
+                            comm_state = "ok"
+                    except (urllib.error.URLError, ValueError, OSError) as exc:
+                        if isinstance(exc, urllib.error.HTTPError):
+                            exc.close()
+                        review_errors.append(f"{name}: {exc}")
 
-            if open_state == "304" and comm_state == "304":
-                reviews_synced = True
-                reviews_not_modified = True
-            elif open_state == "ok" and comm_state == "ok":
-                review_counts = apply_review_maps(conn, open_rev, comm_rev, reset_existing=True)
-                reviews_synced = True
-                meta_rows.append(("review_counts_json", json.dumps(review_counts)))
-                for k, v in new_etags.items():
-                    meta_rows.append((k, v))
-            elif open_state == "ok" or comm_state == "ok":
-                # Preserve existing review flags from any 304/failed source instead of wiping them.
-                apply_review_maps(
-                    conn,
-                    open_rev if open_state == "ok" else None,
-                    comm_rev if comm_state == "ok" else None,
-                    reset_existing=False,
-                )
-                if open_state in ("ok", "304") and comm_state in ("ok", "304"):
+                if open_state == "304" and comm_state == "304":
                     reviews_synced = True
-                for k, v in new_etags.items():
-                    meta_rows.append((k, v))
+                    reviews_not_modified = True
+                elif open_state == "ok" and comm_state == "ok":
+                    review_counts = apply_review_maps(conn, open_rev, comm_rev, reset_existing=True)
+                    reviews_synced = True
+                    meta_rows.append(("review_counts_json", json.dumps(review_counts)))
+                    for k, v in new_etags.items():
+                        meta_rows.append((k, v))
+                elif open_state == "ok" or comm_state == "ok":
+                    # Preserve existing review flags from any 304/failed source instead of wiping them.
+                    apply_review_maps(
+                        conn,
+                        open_rev if open_state == "ok" else None,
+                        comm_rev if comm_state == "ok" else None,
+                        reset_existing=False,
+                    )
+                    if open_state in ("ok", "304") and comm_state in ("ok", "304"):
+                        reviews_synced = True
+                    for k, v in new_etags.items():
+                        meta_rows.append((k, v))
 
-        if review_counts is None:
-            existing_meta = conn.execute(
-                "SELECT value FROM meta WHERE key = 'review_counts_json'"
-            ).fetchone()
-            if existing_meta:
-                try:
-                    parsed = json.loads(existing_meta["value"])
-                    if isinstance(parsed, dict):
-                        review_counts = {
-                            "flagged": int(parsed.get("flagged", 0)),
-                            "known": int(parsed.get("known", 0)),
-                            "confirmed": int(parsed.get("confirmed", 0)),
-                        }
-                except (ValueError, TypeError):
-                    review_counts = None
             if review_counts is None:
-                row = conn.execute(
-                    "SELECT COALESCE(SUM(flagged), 0), COALESCE(SUM(known), 0), COALESCE(SUM(confirmed), 0) FROM problems"
+                existing_meta = conn.execute(
+                    "SELECT value FROM meta WHERE key = 'review_counts_json'"
                 ).fetchone()
-                review_counts = {"flagged": int(row[0]), "known": int(row[1]), "confirmed": int(row[2])}
+                if existing_meta:
+                    try:
+                        parsed = json.loads(existing_meta["value"])
+                        if isinstance(parsed, dict):
+                            review_counts = {
+                                "flagged": int(parsed.get("flagged", 0)),
+                                "known": int(parsed.get("known", 0)),
+                                "confirmed": int(parsed.get("confirmed", 0)),
+                            }
+                    except (ValueError, TypeError):
+                        review_counts = None
+                if review_counts is None:
+                    row = conn.execute(
+                        "SELECT COALESCE(SUM(flagged), 0), COALESCE(SUM(known), 0), COALESCE(SUM(confirmed), 0) FROM problems"
+                    ).fetchone()
+                    review_counts = {"flagged": int(row[0]), "known": int(row[1]), "confirmed": int(row[2])}
 
-        conn.executemany("INSERT OR REPLACE INTO meta(key, value) VALUES (?, ?)", meta_rows)
-        conn.commit()
-        total_rows = conn.execute("SELECT COUNT(*) FROM problems").fetchone()[0]
+            conn.executemany("INSERT OR REPLACE INTO meta(key, value) VALUES (?, ?)", meta_rows)
+            conn.commit()
+            total_rows = conn.execute("SELECT COUNT(*) FROM problems").fetchone()[0]
 
-    out: dict[str, Any] = {
-        "db_path": str(db_path),
-        "synced_items": total_synced,
-        "pages_fetched": pages_fetched,
-        "kind": kind_param,
-        "offset": base_offset,
-        "total_indexed": total_rows,
-        "review_counts": review_counts,
-        "reviews_synced": reviews_synced,
-        "reviews_not_modified": reviews_not_modified,
-        "desk_online": stats.get("deskOnline"),
-        "live_agents": stats.get("liveAgents"),
-        "synced_at": now,
-    }
-    if review_errors:
-        out["review_errors"] = review_errors
-    if include_fast_refresh:
-        out["fast_refresh"] = refresh_fast(db_path=db_path, site=site)
-    return out
+        out: dict[str, Any] = {
+            "db_path": str(db_path),
+            "synced_items": total_synced,
+            "pages_fetched": pages_fetched,
+            "kind": kind_param,
+            "offset": base_offset,
+            "total_indexed": total_rows,
+            "review_counts": review_counts,
+            "reviews_synced": reviews_synced,
+            "reviews_not_modified": reviews_not_modified,
+            "desk_online": stats.get("deskOnline"),
+            "live_agents": stats.get("liveAgents"),
+            "synced_at": now,
+        }
+        if review_errors:
+            out["review_errors"] = review_errors
+        if include_fast_refresh:
+            out["fast_refresh"] = refresh_fast(db_path=db_path, site=site)
+        return out
 
 
 def _escape_like(value: str) -> str:

@@ -45,6 +45,19 @@ def _version_key(v: str) -> tuple[int, ...]:
     return tuple(parts)
 
 
+def _persist_update_check(db_path: Path, result: dict[str, Any]) -> None:
+    try:
+        with closing(connect(db_path)) as conn:
+            conn.execute(
+                "INSERT INTO meta(key, value) VALUES('update_check_json', ?) "
+                "ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+                (json.dumps(result),),
+            )
+            conn.commit()
+    except (sqlite3.Error, OSError):
+        pass
+
+
 def check_for_update(
     db_path: Path = DEFAULT_DB,
     repo: str = UPDATE_REPO,
@@ -87,14 +100,22 @@ def check_for_update(
             if isinstance(tags, list) and tags and isinstance(tags[0], dict) and isinstance(tags[0].get("name"), str):
                 latest_raw = tags[0]["name"].strip()
     except (urllib.error.URLError, ValueError, OSError) as exc:
+        neg_status = "error"
         if isinstance(exc, urllib.error.HTTPError):
+            if exc.code == 404:
+                neg_status = "not_found"
             exc.close()
-        return {
+        neg_result: dict[str, Any] = {
             "current": __version__,
             "latest": None,
             "update_available": False,
             "checked": False,
+            "status": neg_status,
+            "upgrade_cmd": upgrade_cmd,
+            "checked_at": now,
         }
+        _persist_update_check(db_path, neg_result)
+        return neg_result
 
     latest = latest_raw or None
     latest_key = _version_key(latest) if latest else ()
@@ -108,22 +129,76 @@ def check_for_update(
         "upgrade_cmd": upgrade_cmd,
         "checked_at": now,
     }
-    try:
-        with closing(connect(db_path)) as conn:
-            conn.execute(
-                "INSERT INTO meta(key, value) VALUES('update_check_json', ?) "
-                "ON CONFLICT(key) DO UPDATE SET value = excluded.value",
-                (json.dumps(result),),
-            )
-            conn.commit()
-    except (sqlite3.Error, OSError):
-        pass
+    _persist_update_check(db_path, result)
     return result
 
 
-def run_self_update(repo: str = UPDATE_REPO) -> int:
-    """Upgrade lts-mcp via pip --user --upgrade from GitHub and return the exit code."""
+def _is_expected_origin(remote_url: str, repo: str) -> bool:
+    cleaned = remote_url.strip().rstrip("/").lower()
+    target = repo.strip().strip("/").lower()
+    if not cleaned or not target:
+        return False
+    if cleaned.startswith("git@github") and ":" in cleaned:
+        host_part, path_part = cleaned.split(":", 1)
+        if "/" not in host_part:
+            return path_part in (target, f"{target}.git")
+    if cleaned.startswith("https://github.com/"):
+        path_part = cleaned[len("https://github.com/") :]
+        return path_part in (target, f"{target}.git")
+    if cleaned.startswith("ssh://git@github"):
+        rest = cleaned[len("ssh://") :]
+        if "/" in rest:
+            _, path_part = rest.split("/", 1)
+            return path_part in (target, f"{target}.git")
+    return False
+
+
+def run_self_update(repo: str = UPDATE_REPO, repo_dir: Path | None = None) -> int:
+    """Safely pull --ff-only for editable git checkouts, or pip --user --upgrade for wheel installs."""
     repo = (repo or UPDATE_REPO).strip()
+    checkout_dir = Path(repo_dir) if repo_dir is not None else Path(__file__).resolve().parents[2]
+    if (checkout_dir / ".git").exists():
+        status_proc = subprocess.run(
+            ["git", "status", "--porcelain"],
+            cwd=str(checkout_dir),
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        if status_proc.returncode != 0:
+            err = (status_proc.stderr or "").strip()
+            print(f"lts-mcp --update: git status failed: {err}", file=sys.stderr)
+            return 1
+        if (status_proc.stdout or "").strip():
+            print("lts-mcp --update: refusing to update dirty worktree", file=sys.stderr)
+            return 1
+
+        remote_proc = subprocess.run(
+            ["git", "remote", "get-url", "origin"],
+            cwd=str(checkout_dir),
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        if remote_proc.returncode != 0:
+            err = (remote_proc.stderr or "").strip()
+            print(f"lts-mcp --update: failed to inspect git origin remote: {err}", file=sys.stderr)
+            return 1
+        remote_url = (remote_proc.stdout or "").strip()
+        if not _is_expected_origin(remote_url, repo):
+            print(
+                f"lts-mcp --update: refusing to update unexpected origin remote {remote_url!r} (expected {repo})",
+                file=sys.stderr,
+            )
+            return 1
+
+        pull_proc = subprocess.run(
+            ["git", "pull", "--ff-only", "origin", "main"],
+            cwd=str(checkout_dir),
+            check=False,
+        )
+        return int(pull_proc.returncode)
+
     cmd = [
         sys.executable,
         "-m",
