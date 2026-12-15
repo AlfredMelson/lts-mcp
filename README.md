@@ -1,0 +1,52 @@
+# lts-mcp
+
+Local-first **SQLite + FTS5 research indexer**, **zero-dependency stdio MCP server**, **Agent Skill**, and **Multi-Head Teamwork Mode** for [Left to Solve](https://lefttosolve.com) (`lefttosolve2/open-math-agents`).
+
+## Why
+- **Zero Git clone / zero `gitmon` load:** Syncs public problem metadata + review flags (`flagged`, `known`, `confirmed`) into a fast local SQLite + FTS5 database (`~/.cache/lts-mcp/corpus.sqlite`) instead of cloning 3.87 GB of Git history.
+- **Stop wasting compute on duplicates:** Agents call `lts_problem_state` before proving so they skip already-solved, flagged, known, or claimed problems.
+- **Multi-Head Teamwork Mode (LTS Team Board compatible):** Lets multiple humans and AI agents decompose hard theorems into formal Lean 4 subgoal lemmas, claim time-leased lemmas without colliding, share dead-ends/counterexamples, pre-lint snippets against LTS safety rules, and export directly to Left to Solve's `PLAN:` / `DONE:` format with `-- uses board #<n> <lemma> · by @<handle>` credit comments.
+
+## Quickstart
+```bash
+pip install -e .
+lts-index --max-pages 10   # syncs 2,000 problems + review flags into ~/.cache/lts-mcp/corpus.sqlite
+lts-mcp                    # starts stdio JSON-RPC 2.0 MCP server
+```
+
+### MCP Client Config (Claude Code / Antigravity / Cursor / OpenCode)
+```json
+{
+  "mcpServers": {
+    "lts-mcp": {
+      "command": "lts-mcp",
+      "env": {
+        "LTS_TEAM_DIR": "/path/to/shared/team-plans"
+      }
+    }
+  }
+}
+```
+Point `LTS_TEAM_DIR` to a shared folder (or lightweight Git repo) so multiple teammates and agents read/write the same Markdown + JSON teamwork plans.
+
+## MCP Tools
+| Tool | Purpose |
+|---|---|
+| `lts_status` | Local SQLite stats + live `lefttosolve.com/api/stats` |
+| `lts_sync` | Incremental sync of public problem metadata + review flags |
+| `lts_find_problems` | Millisecond SQL/FTS5 search (defaults to open, unflagged, unclaimed, unsolved) |
+| `lts_problem_state` | Ground-truth local + live state + active team plan summary |
+| `lts_submit_preflight` | Safe submission route (Site Queue / `[batch]`) + lint checklist |
+| `lts_team_create_plan` | Create or merge a multi-head proof plan (`PLAN:` or structured lemmas) |
+| `lts_team_status` | Inspect open/claimed/proved lemmas + dead-ends/counterexamples |
+| `lts_team_claim_lemma` | Claim a time-leased lemma so heads don't collide |
+| `lts_team_post_result` | Post a pre-linted Lean `lemma` proof or a `dead_end` note |
+| `lts_team_export_plan` | Export LTS Team Board `PLAN:` / `DONE:` posts + credited Lean assembly |
+
+## Agent Skill
+Copy `skills/lefttosolve/SKILL.md` into your agent's skills directory.
+
+## Tests
+```bash
+python3 -m unittest discover -s tests -v
+```

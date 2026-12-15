@@ -1,0 +1,20 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "lts-mcp"
+version = "0.1.0"
+description = "Local-first SQLite research indexer, MCP server, and multi-agent Teamwork Mode for Left to Solve (lefttosolve.com)"
+readme = "README.md"
+license = {text = "Apache-2.0"}
+requires-python = ">=3.10"
+authors = [{name = "hawktalktech"}]
+dependencies = []
+
+[project.scripts]
+lts-mcp = "lts_mcp.server:main"
+lts-index = "lts_mcp.db:cli_main"
+
+[tool.setuptools.packages.find]
+where = ["src"]
