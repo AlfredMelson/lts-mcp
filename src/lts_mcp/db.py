@@ -705,6 +705,36 @@ def query_problems(
     return [row_to_dict(r) for r in rows]
 
 
+def query_review_candidates(
+    conn: sqlite3.Connection,
+    source: str = "",
+    limit: int = 5,
+) -> list[dict[str, Any]]:
+    """Query solved, unconfirmed, unflagged, unknown, non-solved-elsewhere problems ordered by difficulty."""
+    limit = max(1, min(int(limit), 20))
+    where = [
+        "p.solved = 1",
+        "p.confirmed = 0",
+        "p.flagged = 0",
+        "p.known = 0",
+        "p.solved_elsewhere = 0",
+    ]
+    params: list[Any] = []
+    clean_source = (source or "").replace("\x00", "").strip()
+    if clean_source:
+        where.append("p.source LIKE ? ESCAPE '\\'")
+        params.append(f"%{_escape_like(clean_source)}%")
+    where_sql = "WHERE " + " AND ".join(where)
+    sql = f"""
+        SELECT p.* FROM problems p
+        {where_sql}
+        ORDER BY p.difficulty IS NULL, p.difficulty DESC, p.id ASC
+        LIMIT ?
+    """
+    rows = conn.execute(sql, [*params, limit]).fetchall()
+    return [row_to_dict(r) for r in rows]
+
+
 def get_problem(conn: sqlite3.Connection, problem_id: str) -> dict[str, Any] | None:
     row = conn.execute("SELECT * FROM problems WHERE id = ?", (problem_id,)).fetchone()
     return row_to_dict(row) if row else None

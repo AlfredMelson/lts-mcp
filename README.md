@@ -50,6 +50,26 @@ Point `LTS_TEAM_DIR` to a shared folder (or lightweight Git repo) so multiple te
 | `lts_wiki_decl` | Fetch full declaration metadata (signature, doc, file, URL) by numeric `decl_id` |
 | `lts_wiki_frontier` | List high-leverage frontier problems and ready reduction leaves for Teamwork Mode |
 | `lts_wiki_unlocks` | List `next` / `ready` reduction unlocks (and optional `/api/reuse` lemma candidates) |
+| `lts_review_next` | Reviewer Mode: surface solved, unconfirmed, unflagged problems (highest difficulty first) with live `source_ref` / `lean` enrichment and faithfulness checklist |
+
+## Focused Role Modes (`--role`)
+Run `lts-mcp` with `--role` (or `LTS_ROLE`) to expose only the tools needed for a specific agent workflow and keep MCP context lean (defaults to `full` for all 18 tools):
+
+| Role | Enabled Tools | Purpose |
+|---|---|---|
+| `full` *(default)* | All 18 tools | Complete corpus, solver, reviewer, teamwork, science, and ops suite |
+| `solver` | `lts_find_problems`, `lts_problem_state`, `lts_check_competing_prs`, `lts_wiki_search`, `lts_wiki_unlocks`, `lts_submit_preflight` | Single-agent proving & lemma reuse |
+| `reviewer` | `lts_review_next`, `lts_problem_state`, `lts_wiki_decl`, `lts_check_competing_prs`, `lts_status` | Auditing solved problems for formalization faithfulness & literature priority |
+| `team` | `lts_wiki_frontier`, `lts_problem_state`, `lts_team_create_plan`, `lts_team_status`, `lts_team_claim_lemma`, `lts_team_post_result`, `lts_team_export_plan` | Multi-head proof decomposition & leased lemma coordination |
+| `science` | `lts_science_problems`, `lts_status`, `lts_team_create_plan`, `lts_team_status` | Physics & biology challenge triage + planning |
+| `ops` | `lts_status`, `lts_sync`, `lts_refresh_live`, `lts_check_competing_prs` | Corpus syncing, fast live refresh, and PR/desk monitoring |
+
+Roles are composable via comma-separated names:
+```bash
+lts-mcp --role solver,team
+LTS_ROLE=ops,reviewer lts-mcp
+```
+Calls to tools outside the active role return `isError: true` with a hint to run with `--role full` or include the matching role.
 
 ## Agent Skill
 Copy `skills/lefttosolve/SKILL.md` into your agent's skills directory.

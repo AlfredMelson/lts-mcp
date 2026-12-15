@@ -26,11 +26,12 @@ from lts_mcp.db import (
     connect,
     get_problem,
     query_problems,
+    query_review_candidates,
     refresh_fast,
     sync_corpus,
     upsert_problems,
 )
-from lts_mcp.server import dispatch_rpc, process_line
+from lts_mcp.server import ROLE_TOOLS, TOOLS, dispatch_rpc, process_line, resolve_role_tools
 from lts_mcp.teamwork import (
     claim_lemma,
     create_or_merge_plan,
@@ -1444,6 +1445,253 @@ The lemma below is prose, not a subgoal.
             self.assertFalse(p_err["ok"])
             self.assertIn("502", p_err["error"])
             self.assertTrue(fp.closed)
+
+    def test_query_review_candidates_filtering_ordering_and_clamping(self):
+        items = [
+            {"id": "P.open", "title": "Unsolved", "source": "Erdos", "kind": "open", "difficulty": 99, "solved": False},
+            {"id": "P.confirmed", "title": "Confirmed", "source": "Erdos", "kind": "open", "difficulty": 95, "solved": True},
+            {"id": "P.flagged", "title": "Flagged", "source": "Erdos", "kind": "open", "difficulty": 90, "solved": True},
+            {"id": "P.known", "title": "Known", "source": "Erdos", "kind": "open", "difficulty": 85, "solved": True},
+            {"id": "P.elsewhere", "title": "Elsewhere", "source": "Erdos", "kind": "open", "difficulty": 80, "solved": True},
+            {"id": "P.low", "title": "Low diff", "source": "Erdos", "kind": "open", "difficulty": 10, "solved": True},
+            {"id": "P.high_b", "title": "High B", "source": "Erdos_100%", "kind": "open", "difficulty": 70, "solved": True},
+            {"id": "P.high_a", "title": "High A", "source": "Erdos", "kind": "open", "difficulty": 70, "solved": True},
+            {"id": "P.null", "title": "Null diff", "source": "OEIS", "kind": "open", "difficulty": None, "solved": True},
+        ]
+        with closing(connect(self.db_path)) as conn:
+            upsert_problems(conn, items)
+            apply_review_maps(
+                conn,
+                {"flagged": {"P.flagged": {"reason": "bad"}}, "confirmed": {"P.confirmed": {}}},
+                {"known": {"P.known": {"why": "lit"}}},
+            )
+            apply_solved_elsewhere(conn, {"reports": {"P.elsewhere": {"url": "https://arxiv.org/abs/1234.5678"}}})
+
+            # Highest difficulty first, tie-broken by id ASC, NULL difficulty last
+            cands = query_review_candidates(conn, limit=10)
+            self.assertEqual([c["id"] for c in cands], ["P.high_a", "P.high_b", "P.low", "P.null"])
+
+            # Escaped LIKE source filter
+            pct = query_review_candidates(conn, source="100%", limit=10)
+            self.assertEqual([c["id"] for c in pct], ["P.high_b"])
+
+            # Clamping: limit < 1 -> 1; limit > 20 -> 20
+            self.assertEqual([c["id"] for c in query_review_candidates(conn, limit=0)], ["P.high_a"])
+            many = [{"id": f"M.{i:02d}", "title": f"M{i}", "source": "Bulk", "kind": "open", "difficulty": i, "solved": True} for i in range(25)]
+            upsert_problems(conn, many)
+            clamped = query_review_candidates(conn, source="Bulk", limit=99)
+            self.assertEqual(len(clamped), 20)
+            self.assertEqual(clamped[0]["id"], "M.24")
+
+    def test_lts_review_next_live_enrichment_empty_hint_and_errors(self):
+        # Empty DB returns count=0, hint, review_form_url, and checklist without HTTP calls
+        with mock.patch.object(server_mod, "http_get_json", side_effect=AssertionError("no HTTP on empty")):
+            r_empty = dispatch_rpc(
+                {"jsonrpc": "2.0", "id": 90, "method": "tools/call", "params": {"name": "lts_review_next", "arguments": {}}},
+                self.db_path,
+                self.team_dir,
+            )
+        p_empty = json.loads(r_empty["result"]["content"][0]["text"])
+        self.assertEqual(p_empty["count"], 0)
+        self.assertEqual(p_empty["items"], [])
+        self.assertIn("hint", p_empty)
+        self.assertEqual(
+            p_empty["review_form_url"],
+            f"https://github.com/{db_mod.DEFAULT_REPO}/issues/new?template=review-report.yml",
+        )
+        self.assertEqual(
+            p_empty["checklist"],
+            [
+                "Compare original source_ref against Lean declaration",
+                "Check quantifier order, domains, endpoints, signs, and logical polarity",
+                "Check for empty-domain or vacuous-assumption bugs",
+                "Check literature to verify result was not already known",
+            ],
+        )
+
+        # Populate 4 solved candidates; limit=5 enriches only up to 3 candidates
+        with closing(connect(self.db_path)) as conn:
+            upsert_problems(
+                conn,
+                [
+                    {"id": "R.1", "title": "One", "source": "Erdos", "kind": "open", "difficulty": 90, "solved": True},
+                    {"id": "R.2", "title": "Two", "source": "Erdos", "kind": "open", "difficulty": 80, "solved": True},
+                    {"id": "R.3", "title": "Three", "source": "Erdos", "kind": "open", "difficulty": 70, "solved": True},
+                    {"id": "R.4", "title": "Four", "source": "Erdos", "kind": "open", "difficulty": 60, "solved": True},
+                ],
+            )
+
+        long_stmt = "Prove that " + ("z" * 600)
+        seen_urls: list[str] = []
+        err_fp = io.BytesIO(b"not found")
+        err_404 = urllib.error.HTTPError("https://lefttosolve.com/api/problems/R.2", 404, "Not Found", {}, err_fp)
+
+        def fake_live_get(url: str, timeout: float = 10.0):
+            seen_urls.append(url)
+            if url.endswith("/api/problems/R.1"):
+                return {
+                    "id": "R.1",
+                    "ref": "https://arxiv.org/abs/2401.00001",
+                    "lean": "theorem OMA.solution : True := trivial",
+                    "statement": long_stmt,
+                    "module": "OMA.R1",
+                    "proofFile": "proofs/R1.lean",
+                    "solution": {"handle": "alice"},
+                }
+            if url.endswith("/api/problems/R.2"):
+                raise err_404
+            if url.endswith("/api/problems/R.3"):
+                return {
+                    "id": "R.3",
+                    "ref": "https://oeis.org/A000001",
+                    "lean": "theorem OMA.solution : 1 = 1 := rfl",
+                    "statement": "Short statement",
+                    "module": "OMA.R3",
+                    "proofFile": "proofs/R3.lean",
+                    "solution": {"handle": "bob"},
+                }
+            raise AssertionError(f"unexpected URL {url}")
+
+        with mock.patch.object(server_mod, "http_get_json", side_effect=fake_live_get):
+            r_live = dispatch_rpc(
+                {"jsonrpc": "2.0", "id": 91, "method": "tools/call", "params": {"name": "lts_review_next", "arguments": {"limit": 5, "include_live": True}}},
+                self.db_path,
+                self.team_dir,
+                site="https://site.test/",
+                repo="org/repo",
+            )
+        p_live = json.loads(r_live["result"]["content"][0]["text"])
+        self.assertEqual(p_live["count"], 4)
+        self.assertNotIn("hint", p_live)
+        self.assertEqual(p_live["review_form_url"], "https://github.com/org/repo/issues/new?template=review-report.yml")
+        self.assertEqual(len(seen_urls), 3)  # capped at 3 live lookups even when limit=5 returns 4 items
+        self.assertTrue(err_fp.closed)
+
+        first = p_live["items"][0]
+        self.assertEqual(first["source_ref"], "https://arxiv.org/abs/2401.00001")
+        self.assertEqual(first["lean"], "theorem OMA.solution : True := trivial")
+        self.assertEqual(len(first["statement"]), 500)
+        self.assertTrue(first["statement"].endswith("..."))
+        self.assertEqual(first["module"], "OMA.R1")
+        self.assertEqual(first["proofFile"], "proofs/R1.lean")
+        self.assertEqual(first["solution"], {"handle": "alice"})
+
+        second = p_live["items"][1]
+        self.assertIn("404", second["live_error"])
+        third = p_live["items"][2]
+        self.assertEqual(third["statement"], "Short statement")
+        fourth = p_live["items"][3]
+        self.assertNotIn("source_ref", fourth)
+
+        # include_live=False skips HTTP entirely; non-matching source returns count=0 + hint
+        with mock.patch.object(server_mod, "http_get_json", side_effect=AssertionError("no HTTP")):
+            r_nive = dispatch_rpc(
+                {"jsonrpc": "2.0", "id": 92, "method": "tools/call", "params": {"name": "lts_review_next", "arguments": {"source": "NonExistent", "include_live": False}}},
+                self.db_path,
+                self.team_dir,
+            )
+            p_none = json.loads(r_nive["result"]["content"][0]["text"])
+            self.assertEqual(p_none["count"], 0)
+            self.assertIn("hint", p_none)
+
+    def test_role_modes_resolve_enforcement_and_cli(self):
+        # full / "" / None return all TOOLS including lts_review_next
+        all_names = [t["name"] for t in TOOLS]
+        self.assertIn("lts_review_next", all_names)
+        for full_val in ("full", "", None):
+            resolved = resolve_role_tools(full_val)
+            self.assertEqual([t["name"] for t in resolved], all_names)
+
+        # Single roles match ROLE_TOOLS exactly
+        for role_name, expected_set in ROLE_TOOLS.items():
+            resolved_names = {t["name"] for t in resolve_role_tools(role_name)}
+            self.assertEqual(resolved_names, expected_set, role_name)
+
+        # Composable roles (comma-separated, whitespace, case-insensitive)
+        composed = {t["name"] for t in resolve_role_tools("ops, reviewer")}
+        self.assertEqual(composed, ROLE_TOOLS["ops"] | ROLE_TOOLS["reviewer"])
+        composed2 = {t["name"] for t in resolve_role_tools("SOLVER,team")}
+        self.assertEqual(composed2, ROLE_TOOLS["solver"] | ROLE_TOOLS["team"])
+
+        # Invalid roles raise ValueError
+        for bad_role in ("unknown", "solver,bogus", ",", " , "):
+            with self.assertRaises(ValueError):
+                resolve_role_tools(bad_role)
+
+        # tools/list + tools/call enforcement via dispatch_rpc & process_line
+        listed = dispatch_rpc({"jsonrpc": "2.0", "id": 100, "method": "tools/list"}, self.db_path, self.team_dir, role="reviewer")
+        listed_names = {t["name"] for t in listed["result"]["tools"]}
+        self.assertEqual(listed_names, ROLE_TOOLS["reviewer"])
+
+        # Allowed tool succeeds under role="reviewer"
+        ok_call = process_line(
+            json.dumps({"jsonrpc": "2.0", "id": 101, "method": "tools/call", "params": {"name": "lts_status", "arguments": {"live": False}}}),
+            self.db_path,
+            self.team_dir,
+            role="reviewer",
+        )
+        self.assertNotIn("isError", ok_call["result"])
+        self.assertEqual(json.loads(ok_call["result"]["content"][0]["text"])["indexed_problems"], 0)
+
+        # Disallowed tool returns isError=True with actionable message
+        blocked_call = dispatch_rpc(
+            {"jsonrpc": "2.0", "id": 102, "method": "tools/call", "params": {"name": "lts_sync", "arguments": {}}},
+            self.db_path,
+            self.team_dir,
+            role="reviewer",
+        )
+        self.assertTrue(blocked_call["result"]["isError"])
+        self.assertEqual(
+            blocked_call["result"]["content"][0]["text"],
+            "tool lts_sync is not enabled in role 'reviewer'; start lts-mcp with --role full or include the matching role",
+        )
+
+        # CLI --role and LTS_ROLE env var in real stdio subprocess
+        repo_root = str(Path(__file__).resolve().parents[1])
+        src_path = str(Path(__file__).resolve().parents[1] / "src")
+        rpc_input = (
+            json.dumps({"jsonrpc": "2.0", "id": 1, "method": "tools/list"}) + "\n"
+            + json.dumps({"jsonrpc": "2.0", "id": 2, "method": "tools/call", "params": {"name": "lts_team_status", "arguments": {"problem_id": "X"}}}) + "\n"
+        )
+        proc_cli = subprocess.run(
+            [sys.executable, "-m", "lts_mcp.server", "--role", "ops"],
+            cwd=repo_root,
+            env={"PYTHONPATH": src_path},
+            input=rpc_input,
+            capture_output=True,
+            text=True,
+            timeout=10,
+        )
+        self.assertEqual(proc_cli.returncode, 0, proc_cli.stderr)
+        lines_cli = [json.loads(line) for line in proc_cli.stdout.strip().splitlines()]
+        self.assertEqual({t["name"] for t in lines_cli[0]["result"]["tools"]}, ROLE_TOOLS["ops"])
+        self.assertTrue(lines_cli[1]["result"]["isError"])
+        self.assertIn("not enabled in role 'ops'", lines_cli[1]["result"]["content"][0]["text"])
+
+        proc_env = subprocess.run(
+            [sys.executable, "-m", "lts_mcp.server"],
+            cwd=repo_root,
+            env={"PYTHONPATH": src_path, "LTS_ROLE": "solver,team"},
+            input=json.dumps({"jsonrpc": "2.0", "id": 3, "method": "tools/list"}) + "\n",
+            capture_output=True,
+            text=True,
+            timeout=10,
+        )
+        self.assertEqual(proc_env.returncode, 0, proc_env.stderr)
+        env_tools = {t["name"] for t in json.loads(proc_env.stdout.strip())["result"]["tools"]}
+        self.assertEqual(env_tools, ROLE_TOOLS["solver"] | ROLE_TOOLS["team"])
+
+        proc_bad = subprocess.run(
+            [sys.executable, "-m", "lts_mcp.server", "--role", "notarole"],
+            cwd=repo_root,
+            env={"PYTHONPATH": src_path},
+            input="",
+            capture_output=True,
+            text=True,
+            timeout=10,
+        )
+        self.assertNotEqual(proc_bad.returncode, 0)
+        self.assertIn("unknown role", proc_bad.stderr)
 
 
 if __name__ == "__main__":

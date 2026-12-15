@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import argparse
 import json
 import os
 import sys
@@ -22,6 +23,7 @@ from .db import (
     get_solved_elsewhere,
     http_get_json,
     query_problems,
+    query_review_candidates,
     refresh_fast,
     sync_corpus,
 )
@@ -246,7 +248,56 @@ TOOLS: list[dict[str, Any]] = [
             },
         },
     },
+    {
+        "name": "lts_review_next",
+        "description": "Reviewer Mode: pick solved, unconfirmed, unflagged problems (highest difficulty first) to audit statement faithfulness and literature status.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "limit": {"type": "integer", "default": 3, "description": "Max candidates to return (1-10, default 3)."},
+                "source": {"type": "string", "default": "", "description": "Optional source substring filter."},
+                "include_live": {"type": "boolean", "default": True, "description": "Fetch live problem details (ref, lean, statement, module, proofFile, solution) for up to 3 candidates."},
+            },
+        },
+    },
 ]
+
+ALL_TOOL_NAMES: frozenset[str] = frozenset(t["name"] for t in TOOLS)
+
+ROLE_TOOLS: dict[str, frozenset[str]] = {
+    "solver": frozenset({"lts_find_problems", "lts_problem_state", "lts_check_competing_prs", "lts_wiki_search", "lts_wiki_unlocks", "lts_submit_preflight"}),
+    "reviewer": frozenset({"lts_review_next", "lts_problem_state", "lts_wiki_decl", "lts_check_competing_prs", "lts_status"}),
+    "team": frozenset({"lts_wiki_frontier", "lts_problem_state", "lts_team_create_plan", "lts_team_status", "lts_team_claim_lemma", "lts_team_post_result", "lts_team_export_plan"}),
+    "science": frozenset({"lts_science_problems", "lts_status", "lts_team_create_plan", "lts_team_status"}),
+    "ops": frozenset({"lts_status", "lts_sync", "lts_refresh_live", "lts_check_competing_prs"}),
+}
+
+
+def resolve_role_tools(role: str | None) -> list[dict[str, Any]]:
+    """Return the subset of TOOLS enabled for a role ('full'/empty/None or comma-separated roles)."""
+    if role is None:
+        return list(TOOLS)
+    if not isinstance(role, str):
+        raise ValueError(f"invalid role: {role!r}")
+    cleaned = role.strip().lower()
+    if not cleaned or cleaned == "full":
+        return list(TOOLS)
+    parts = [p.strip() for p in cleaned.split(",") if p.strip()]
+    if not parts:
+        raise ValueError(f"unknown role: {role!r}")
+    allowed: set[str] = set()
+    include_all = False
+    for part in parts:
+        if part == "full":
+            include_all = True
+            continue
+        if part not in ROLE_TOOLS:
+            valid = ", ".join(["full", *ROLE_TOOLS.keys()])
+            raise ValueError(f"unknown role {part!r}; expected one of: {valid}")
+        allowed.update(ROLE_TOOLS[part])
+    if include_all:
+        return list(TOOLS)
+    return [tool for tool in TOOLS if tool["name"] in allowed]
 
 
 def _require_str(args: dict[str, Any], key: str) -> str:
@@ -302,7 +353,7 @@ def _truncate_text(val: Any, max_len: int) -> str:
     return s[: max(0, max_len - 3)] + "..."
 
 
-def _wiki_get_json(url: str, timeout: float = 10.0) -> tuple[Any, str | None]:
+def _safe_get_json(url: str, timeout: float = 10.0) -> tuple[Any, str | None]:
     try:
         return http_get_json(url, timeout=timeout), None
     except urllib.error.HTTPError as e:
@@ -312,6 +363,9 @@ def _wiki_get_json(url: str, timeout: float = 10.0) -> tuple[Any, str | None]:
             e.close()
     except (urllib.error.URLError, ValueError, OSError) as e:
         return None, str(e)
+
+
+_wiki_get_json = _safe_get_json
 
 
 def handle_tool(
@@ -814,6 +868,53 @@ def handle_tool(
                 out["reuse_error"] = reuse_err
         return out
 
+    if name == "lts_review_next":
+        limit = max(1, min(_opt_int(args, "limit", 3), 10))
+        raw_source = args.get("source")
+        if raw_source is None:
+            source = ""
+        elif isinstance(raw_source, str):
+            source = raw_source.strip()
+        else:
+            raise ValueError("argument source must be a string")
+        include_live = _opt_bool(args, "include_live", True)
+        with closing(connect(db_path)) as conn:
+            items = query_review_candidates(conn, source=source, limit=limit)
+            indexed_total = conn.execute("SELECT COUNT(*) FROM problems").fetchone()[0] if not items else None
+        if include_live and items:
+            for item in items[:3]:
+                q_id = urllib.parse.quote(str(item["id"]), safe="")
+                data, err = _safe_get_json(f"{site}/api/problems/{q_id}", timeout=10.0)
+                if err is not None:
+                    item["live_error"] = err
+                elif not isinstance(data, dict):
+                    item["live_error"] = "unexpected live problem response"
+                else:
+                    item["source_ref"] = data.get("ref")
+                    item["lean"] = data.get("lean")
+                    item["statement"] = _truncate_text(data.get("statement"), 500)
+                    item["module"] = data.get("module")
+                    item["proofFile"] = data.get("proofFile")
+                    item["solution"] = data.get("solution")
+        out = {
+            "count": len(items),
+            "items": items,
+            "review_form_url": f"https://github.com/{repo}/issues/new?template=review-report.yml",
+            "checklist": [
+                "Compare original source_ref against Lean declaration",
+                "Check quantifier order, domains, endpoints, signs, and logical polarity",
+                "Check for empty-domain or vacuous-assumption bugs",
+                "Check literature to verify result was not already known",
+            ],
+        }
+        if not items:
+            out["hint"] = (
+                "Local SQLite index is empty. Call lts_sync (e.g. kind='all', max_pages=10) or lts_refresh_live first."
+                if indexed_total == 0
+                else "No solved unconfirmed review candidates found in local index. Try lts_sync(kind='all') or lts_refresh_live, or clear the source filter."
+            )
+        return out
+
     raise ValueError(f"unknown tool: {name}")
 
 
@@ -828,6 +929,7 @@ def dispatch_rpc(
     site: str = DEFAULT_SITE,
     repo: str = DEFAULT_REPO,
     wiki: str = DEFAULT_WIKI,
+    role: str = "full",
 ) -> dict[str, Any] | None:
     if not isinstance(msg, dict):
         return _rpc_error(None, -32600, "Invalid Request: expected JSON object")
@@ -865,7 +967,7 @@ def dispatch_rpc(
             },
         }
     if method == "tools/list":
-        return {"jsonrpc": "2.0", "id": req_id, "result": {"tools": TOOLS}}
+        return {"jsonrpc": "2.0", "id": req_id, "result": {"tools": resolve_role_tools(role)}}
     if method == "tools/call":
         tool_name = params.get("name")
         if not isinstance(tool_name, str) or not tool_name:
@@ -873,6 +975,22 @@ def dispatch_rpc(
         raw_args = params.get("arguments")
         if raw_args is not None and not isinstance(raw_args, dict):
             return _rpc_error(req_id, -32602, "Invalid params: arguments must be an object")
+        enabled_tools = resolve_role_tools(role)
+        enabled_names = {t["name"] for t in enabled_tools}
+        if tool_name in ALL_TOOL_NAMES and tool_name not in enabled_names:
+            return {
+                "jsonrpc": "2.0",
+                "id": req_id,
+                "result": {
+                    "isError": True,
+                    "content": [
+                        {
+                            "type": "text",
+                            "text": f"tool {tool_name} is not enabled in role '{role}'; start lts-mcp with --role full or include the matching role",
+                        }
+                    ],
+                },
+            }
         try:
             res = handle_tool(
                 tool_name,
@@ -904,6 +1022,7 @@ def process_line(
     site: str = DEFAULT_SITE,
     repo: str = DEFAULT_REPO,
     wiki: str = DEFAULT_WIKI,
+    role: str = "full",
 ) -> dict[str, Any] | None:
     stripped = line.strip()
     if not stripped:
@@ -912,15 +1031,26 @@ def process_line(
         msg = json.loads(stripped)
     except ValueError:
         return _rpc_error(None, -32700, "Parse error")
-    return dispatch_rpc(msg, db_path=db_path, team_dir=team_dir, site=site, repo=repo, wiki=wiki)
+    return dispatch_rpc(msg, db_path=db_path, team_dir=team_dir, site=site, repo=repo, wiki=wiki, role=role)
 
 
-def main() -> int:
+def main(argv: list[str] | None = None) -> int:
+    ap = argparse.ArgumentParser(description="Zero-dependency stdio JSON-RPC 2.0 MCP server for Left to Solve.")
+    ap.add_argument(
+        "--role",
+        default=os.environ.get("LTS_ROLE", "full"),
+        help="Comma-separated tool role profile (full, solver, reviewer, team, science, ops; default: LTS_ROLE or 'full').",
+    )
+    args = ap.parse_args(argv)
+    try:
+        resolve_role_tools(args.role)
+    except ValueError as exc:
+        ap.error(str(exc))
     while True:
         line = sys.stdin.readline()
         if not line:
             break
-        reply = process_line(line)
+        reply = process_line(line, role=args.role)
         if reply is not None:
             sys.stdout.write(json.dumps(reply, ensure_ascii=False) + "\n")
             sys.stdout.flush()
