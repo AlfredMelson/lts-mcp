@@ -2,24 +2,35 @@
 
 from __future__ import annotations
 
+import io
 import json
+import sqlite3
+import subprocess
 import sys
 import tempfile
 import unittest
+import urllib.error
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing
 from pathlib import Path
+from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 
-from lts_mcp.db import apply_review_maps, connect, get_problem, query_problems, upsert_problems
-from lts_mcp.server import dispatch_rpc
+import lts_mcp.db as db_mod
+import lts_mcp.server as server_mod
+from lts_mcp.db import apply_review_maps, connect, get_problem, query_problems, sync_corpus, upsert_problems
+from lts_mcp.server import dispatch_rpc, process_line
 from lts_mcp.teamwork import (
     claim_lemma,
     create_or_merge_plan,
     export_lts_board,
+    get_plan_status,
     lint_lean_snippet,
+    load_plan,
     parse_plan_text,
     post_result,
+    save_plan,
 )
 
 
@@ -151,6 +162,424 @@ class LtsMcpTests(unittest.TestCase):
         )
         payload = json.loads(call["result"]["content"][0]["text"])
         self.assertEqual(payload["indexed_problems"], 0)
+
+    def test_fts5_query_safety_special_ids_symbols_and_kind_all(self):
+        items = [
+            {
+                "id": "Erdos-101",
+                "title": "Hyphenated problem",
+                "source": "Erdos_100%",
+                "kind": "open",
+                "fields": ["Number Theory"],
+                "difficulty": 25,
+                "excerpt": "Study Erdos-101 bounds.",
+            },
+            {
+                "id": "ComplexityTheory.P_ne_NP",
+                "title": "P ≠ NP",
+                "source": "Millennium Prize",
+                "kind": "open",
+                "fields": ["Computer Science"],
+                "difficulty": 100,
+                "excerpt": "P ≠ NP conjecture.",
+            },
+            {
+                "id": "oeis-a261533.R1.H2",
+                "title": "Step a:b \"quoted\" 'single' NOT OR AND",
+                "source": "OEIS",
+                "kind": "step",
+                "fields": ["Sequences"],
+                "difficulty": 15,
+                "excerpt": "Hypothesis H2 for oeis-a261533.R1.H2",
+            },
+            {
+                "id": "Erdos.104",
+                "title": "Confirmed after flag",
+                "source": "Erdos",
+                "kind": "known",
+                "fields": ["Number Theory"],
+                "difficulty": 12,
+                "excerpt": "Confirmed statement.",
+            },
+        ]
+        with closing(connect(self.db_path)) as conn:
+            self.assertEqual(upsert_problems(conn, items), 4)
+            apply_review_maps(
+                conn,
+                {"flagged": {"Erdos.104": {"why": "resolved"}}, "confirmed": {"Erdos.104": {}}},
+                {"flagged": {"Erdos.104": {"reporter": "alice"}}},
+            )
+            # Confirmed problems remain visible when unflagged_only=True
+            known_rows = query_problems(conn, kind="known", unflagged_only=True)
+            self.assertEqual([r["id"] for r in known_rows], ["Erdos.104"])
+            self.assertTrue(known_rows[0]["confirmed"])
+            self.assertEqual(known_rows[0]["review_note"], "resolved")
+
+            # kind="all" and kind="" match across kinds
+            all_kind = query_problems(conn, kind="all", unflagged_only=True)
+            self.assertEqual(len(all_kind), 4)
+            empty_kind = query_problems(conn, kind="", unflagged_only=True)
+            self.assertEqual(len(empty_kind), 4)
+
+            # None of these FTS5-hostile queries may throw OperationalError
+            queries = [
+                ("Erdos-101", "Erdos-101"),
+                ("P ≠ NP", "ComplexityTheory.P_ne_NP"),
+                ("≠", "ComplexityTheory.P_ne_NP"),
+                ("oeis-a261533.R1.H2", "oeis-a261533.R1.H2"),
+                ('a:b "quoted"', "oeis-a261533.R1.H2"),
+                ("'single'", "oeis-a261533.R1.H2"),
+                ("NOT OR AND", "oeis-a261533.R1.H2"),
+                ("-Erdos", None),
+                ("title:Collatz", None),
+                ('"', None),
+                ('""', None),
+                ("*", None),
+                ("---", None),
+                ("^Erdos", "Erdos-101"),
+                ("Erdos\x00-101", "Erdos-101"),
+                ("   ", None),
+            ]
+            for q, expected_id in queries:
+                res = query_problems(conn, query=q, kind="all", unflagged_only=False, unsolved_only=False, unclaimed_only=False)
+                if expected_id is not None:
+                    self.assertIn(expected_id, [r["id"] for r in res], f"query={q!r} got {res}")
+
+            # Escaped LIKE on source with %
+            pct_res = query_problems(conn, source="100%", kind="all")
+            self.assertEqual([r["id"] for r in pct_res], ["Erdos-101"])
+
+    def test_sync_corpus_offset_pagination_and_review_preservation(self):
+        pages = {
+            0: {
+                "total": 3,
+                "items": [
+                    {"id": "P.1", "title": "One", "source": "S", "kind": "open", "fields": []},
+                    {"id": "P.2", "title": "Two", "source": "S", "kind": "open", "fields": []},
+                ],
+            },
+            2: {
+                "total": 3,
+                "items": [
+                    {"id": "P.3", "title": "Three", "source": "S", "kind": "open", "fields": []},
+                ],
+            },
+        }
+        seen_urls: list[str] = []
+        fail_reviews = False
+
+        def fake_get(url: str, timeout: float = 20.0):
+            seen_urls.append(url)
+            if url.endswith("/api/stats"):
+                return {"deskOnline": True, "liveAgents": 7}
+            if "/api/problems?" in url:
+                self.assertIn("kind=all", url)
+                self.assertNotIn("page=", url)
+                offset = int(url.split("offset=")[1].split("&")[0])
+                return pages.get(offset, {"total": 3, "items": []})
+            if "open_review.json" in url:
+                if fail_reviews:
+                    raise urllib.error.HTTPError(url, 429, "Too Many Requests", {}, io.BytesIO(b""))
+                return {"flagged": {"P.2": {"reason": "bad"}}, "confirmed": {}}
+            if "community_review.json" in url:
+                if fail_reviews:
+                    raise urllib.error.HTTPError(url, 429, "Too Many Requests", {}, io.BytesIO(b""))
+                return {"known": {"P.3": {"why": "already known"}}}
+            raise AssertionError(f"unexpected URL {url}")
+
+        with mock.patch.object(db_mod, "http_get_json", side_effect=fake_get):
+            res1 = sync_corpus(db_path=self.db_path, max_pages=5, page_size=2, include_reviews=True)
+            self.assertEqual(res1["synced_items"], 3)
+            self.assertEqual(res1["pages_fetched"], 2)
+            self.assertEqual(res1["total_indexed"], 3)
+            self.assertTrue(res1["reviews_synced"])
+            self.assertEqual(res1["review_counts"], {"flagged": 1, "known": 1, "confirmed": 0})
+
+            # Second sync with include_reviews=False MUST NOT clobber review flags or meta counts.
+            res2 = sync_corpus(db_path=self.db_path, max_pages=5, page_size=2, include_reviews=False)
+            self.assertFalse(res2["reviews_synced"])
+            self.assertEqual(res2["review_counts"], {"flagged": 1, "known": 1, "confirmed": 0})
+            with closing(connect(self.db_path)) as conn:
+                self.assertTrue(get_problem(conn, "P.2")["flagged"])
+                self.assertTrue(get_problem(conn, "P.3")["known"])
+
+            # Third sync with include_reviews=True when GitHub returns 429 MUST NOT clobber flags.
+            fail_reviews = True
+            res3 = sync_corpus(db_path=self.db_path, max_pages=5, page_size=2, include_reviews=True)
+            self.assertFalse(res3["reviews_synced"])
+            self.assertIn("review_errors", res3)
+            self.assertEqual(res3["review_counts"], {"flagged": 1, "known": 1, "confirmed": 0})
+            with closing(connect(self.db_path)) as conn:
+                self.assertTrue(get_problem(conn, "P.2")["flagged"])
+                self.assertTrue(get_problem(conn, "P.3")["known"])
+
+    def test_lint_lean_snippet_matches_team_test_ground_truth(self):
+        good = [
+            "lemma foo (n : ℕ) : n + 0 = n := by simp",
+            "-- helper\n@[simp] theorem bar : 1 + 1 = 2 := by\n  set_option maxHeartbeats 400000 in\n  norm_num",
+            "-- no sorry here\nlemma a : True := trivial",
+            "-- /- inside line comment\nlemma a : True := trivial",
+            "/-/-/ lemma a : True := trivial",
+            "lemma run_snoc (n : ℕ) : n = n := rfl",
+            "lemma char_ok : True := by\n  have c := '\\''\n  trivial",
+        ]
+        for code in good:
+            self.assertEqual(lint_lean_snippet(code), [], f"expected pass for: {code!r}")
+
+        bad = {
+            "#eval IO.println 1\nlemma a : True := trivial": "forbidden",
+            "lemma a : True := by sorry": "sorry",
+            "lemma a : True := by native_decide": "native_decide",
+            "import Mathlib\nlemma a : True := trivial": "import",
+            'lemma a : "x" = "x" := rfl': "double-quote",
+            "@[implemented_by foo] lemma a : True := trivial": "attribute",
+            "set_option maxHeartbeats 0\nlemma a : True := trivial": "set_option",
+            "set_option maxHeartbeats 0 in\nlemma a : True := trivial": "set_option",
+            "set_option maxHeartbeats 400000\nlemma a : True := trivial": "set_option",
+            "macro_rules | `(tactic| foo) => `(tactic| rfl)\nlemma a : True := trivial": "macro",
+            "lemma a : True := by\n  run_tac pure ()": "run_tac",
+            "run_meta pure ()\nlemma a : True := trivial": "run_meta",
+            "lemma a : True := sorryAx _ false": "sorryAx",
+            "export «x» (y)\nlemma a : True := trivial": "export",
+            "open Lean in\ninstance : ToMessageData (List Name) := ⟨fun _ => .nil⟩\nlemma a : True := trivial": "MessageData",
+            "def x : BaseIO Unit := pure ()\nlemma a : True := trivial": "BaseIO",
+            "def x : ℕ := unsafeBaseIO (pure 0)\nlemma a : True := trivial": "unsafeBaseIO",
+            "set_option «debug».skipKernelTC true in\nlemma a : True := trivial": "skipKernel",
+            "set_option «maxHeartbeats» 400000 in\nlemma a : True := trivial": "set_option",
+            "lemma a : True := dbgTrace (toString 1) fun _ => trivial": "dbg",
+            "open Lean in\nlemma a : True := ofReduceBool _ _ rfl": "ofReduceBool",
+            "open Lean in\ndef x := Elab.Command.elabCommand\nlemma a : True := trivial": "Elab",
+            "/- open comment\nlemma a : True := trivial": "unterminated",
+            "/--/\nlemma a : True := trivial": "unterminated",
+            'def s := "/-"\nlemma a : True := sorry\n-- -/': "sorry",
+            "def f : ℕ := 3": "declares no lemma",
+        }
+        for code, needle in bad.items():
+            errs = lint_lean_snippet(code)
+            self.assertTrue(any(needle in e for e in errs), f"code={code!r} -> errs={errs!r} missing {needle!r}")
+
+    def test_parse_plan_text_multiline_duplicates_done_and_cap(self):
+        plan_text = """PLAN: induction on n.
+- lemma step_bound (n : ℕ) : f (n + 1) ≤ 2 * f n   -- by the recurrence
+- lemma base_case : f 0 = 1
+theorem long_one (a b : ℕ)
+    (h : a ≤ b) : g a ≤ g b := by sorry
+lemma step_bound : duplicate
+The lemma below is prose, not a subgoal.
+* lemma bad name : x"""
+        items = parse_plan_text(plan_text)
+        self.assertEqual([x["name"] for x in items], ["step_bound", "base_case", "long_one", "bad"])
+        self.assertEqual(items[0]["statement"], "(n : ℕ) : f (n + 1) ≤ 2 * f n")
+        self.assertEqual(items[0]["detail"], "by the recurrence")
+        self.assertEqual(items[2]["statement"], "(a b : ℕ) (h : a ≤ b) : g a ≤ g b")
+        self.assertEqual(parse_plan_text("DONE: lemma x : True"), [])
+        self.assertEqual(parse_plan_text("DONE: board #1 x\nlemma x : True"), [])
+        twelve = "PLAN:\n" + "\n".join(f"lemma l{i} : True" for i in range(12))
+        self.assertEqual(len(parse_plan_text(twelve)), 8)
+
+    def test_teamwork_concurrency_lease_expiry_and_guards(self):
+        create_or_merge_plan(
+            "Erdos-Race",
+            "concurrent test",
+            lemmas=[
+                {"name": "l1", "statement": ": 1 = 1"},
+                {"name": "l2", "statement": ": 2 = 2"},
+            ],
+            team_dir=self.team_dir,
+        )
+
+        # 12 concurrent threads racing to claim l1: exactly 1 must succeed.
+        def try_claim(idx: int):
+            return claim_lemma("Erdos-Race", "l1", f"agent-{idx}", lease_seconds=60, team_dir=self.team_dir)
+
+        with ThreadPoolExecutor(max_workers=12) as pool:
+            results = list(pool.map(try_claim, range(12)))
+        winners = [r for r in results if r["ok"]]
+        self.assertEqual(len(winners), 1)
+        winner_id = winners[0]["lemma"]["claimed_by"]
+
+        # Another agent cannot post proof while winner holds active lease.
+        other_id = "agent-other"
+        blocked = post_result(
+            "Erdos-Race",
+            "lemma",
+            other_id,
+            lemma_name="l1",
+            lean_code="lemma l1 : 1 = 1 := rfl",
+            team_dir=self.team_dir,
+        )
+        self.assertFalse(blocked["ok"])
+
+        # Simulate lease expiry: status reports open (lease expired) and another agent can claim it.
+        plan = load_plan("Erdos-Race", self.team_dir)
+        plan["lemmas"][0]["lease_until"] = 1
+        save_plan(plan, self.team_dir)
+        status = get_plan_status("Erdos-Race", self.team_dir)
+        self.assertEqual(status["lemmas"][0]["status"], "open")
+        self.assertTrue(status["lemmas"][0]["lease_expired"])
+
+        reclaim = claim_lemma("Erdos-Race", "l1", other_id, lease_seconds=60, team_dir=self.team_dir)
+        self.assertTrue(reclaim["ok"])
+
+        # Proving l1 succeeds, and subsequent attempts to overwrite or re-claim fail.
+        proved = post_result(
+            "Erdos-Race",
+            "lemma",
+            other_id,
+            lemma_name="l1",
+            lean_code="lemma l1 : 1 = 1 := rfl",
+            team_dir=self.team_dir,
+        )
+        self.assertTrue(proved["ok"])
+        overwrite = post_result(
+            "Erdos-Race",
+            "lemma",
+            winner_id,
+            lemma_name="l1",
+            lean_code="lemma l1 : 1 = 1 := rfl",
+            team_dir=self.team_dir,
+        )
+        self.assertFalse(overwrite["ok"])
+        self.assertFalse(claim_lemma("Erdos-Race", "l1", winner_id, team_dir=self.team_dir)["ok"])
+
+        # Concurrent dead_end + lemma proof on l2 must not lose either write or corrupt JSON.
+        def post_de(_):
+            return post_result("Erdos-Race", "dead_end", "scout-1", lemma_name="l2", note="omega fails", team_dir=self.team_dir)
+
+        def post_pf(_):
+            return post_result("Erdos-Race", "lemma", "prover-1", lemma_name="l2", lean_code="lemma l2 : 2 = 2 := rfl", team_dir=self.team_dir)
+
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            f1 = pool.submit(post_de, 0)
+            f2 = pool.submit(post_pf, 0)
+            self.assertTrue(f1.result()["ok"])
+            self.assertTrue(f2.result()["ok"])
+        final_plan = load_plan("Erdos-Race", self.team_dir)
+        self.assertEqual(final_plan["lemmas"][1]["status"], "proved")
+        self.assertEqual(len(final_plan["dead_ends"]), 1)
+
+        # Multi-process race via real subprocesses (verifies OS-level fcntl.flock)
+        create_or_merge_plan(
+            "Erdos-MP",
+            "multiprocess race",
+            lemmas=[{"name": "mp1", "statement": ": 1 = 1"}],
+            team_dir=self.team_dir,
+        )
+        src_dir = str(Path(__file__).resolve().parents[1] / "src")
+        worker = (
+            "import json, sys; sys.path.insert(0, sys.argv[1]); "
+            "from pathlib import Path; from lts_mcp.teamwork import claim_lemma; "
+            "print(json.dumps(claim_lemma('Erdos-MP', 'mp1', sys.argv[2], team_dir=Path(sys.argv[3]))))"
+        )
+        procs = [
+            subprocess.Popen(
+                [sys.executable, "-I", "-c", worker, src_dir, f"proc-{i}", str(self.team_dir)],
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+            )
+            for i in range(6)
+        ]
+        mp_results = []
+        for p in procs:
+            out, err = p.communicate(timeout=10)
+            self.assertEqual(p.returncode, 0, err)
+            mp_results.append(json.loads(out))
+        self.assertEqual(sum(1 for r in mp_results if r["ok"]), 1)
+
+    def test_mcp_jsonrpc_compliance_errors_and_problem_state(self):
+        # ping
+        pong = dispatch_rpc({"jsonrpc": "2.0", "id": 10, "method": "ping"}, self.db_path, self.team_dir)
+        self.assertEqual(pong, {"jsonrpc": "2.0", "id": 10, "result": {}})
+
+        # notifications/* and requests without id produce no reply
+        self.assertIsNone(dispatch_rpc({"jsonrpc": "2.0", "method": "notifications/initialized"}, self.db_path, self.team_dir))
+        self.assertIsNone(dispatch_rpc({"jsonrpc": "2.0", "method": "notifications/cancelled", "params": {"requestId": 1}}, self.db_path, self.team_dir))
+        self.assertIsNone(dispatch_rpc({"jsonrpc": "2.0", "method": "ping"}, self.db_path, self.team_dir))
+
+        # malformed JSON -> -32700 Parse error
+        bad_json = process_line("{not valid json", self.db_path, self.team_dir)
+        self.assertEqual(bad_json["error"]["code"], -32700)
+        self.assertIsNone(bad_json["id"])
+
+        # non-object JSON and missing method -> -32600 Invalid Request
+        self.assertEqual(dispatch_rpc([1, 2, 3], self.db_path, self.team_dir)["error"]["code"], -32600)
+        self.assertEqual(dispatch_rpc({"jsonrpc": "2.0", "id": 11}, self.db_path, self.team_dir)["error"]["code"], -32600)
+
+        # non-object params/arguments -> -32602 Invalid params
+        self.assertEqual(dispatch_rpc({"jsonrpc": "2.0", "id": 12, "method": "tools/list", "params": []}, self.db_path, self.team_dir)["error"]["code"], -32602)
+        self.assertEqual(
+            dispatch_rpc({"jsonrpc": "2.0", "id": 13, "method": "tools/call", "params": {"name": "lts_status", "arguments": "bad"}}, self.db_path, self.team_dir)["error"]["code"],
+            -32602,
+        )
+
+        # Missing required tool args return graceful isError=True (not raw KeyError)
+        for tool_name, bad_args, expected_key in [
+            ("lts_problem_state", {}, "problem_id"),
+            ("lts_submit_preflight", {}, "problem_id"),
+            ("lts_team_create_plan", {"problem_id": "X"}, "strategy"),
+            ("lts_team_status", {}, "problem_id"),
+            ("lts_team_claim_lemma", {"problem_id": "X", "lemma_name": "a"}, "agent_id"),
+            ("lts_team_post_result", {"problem_id": "X", "kind": "lemma"}, "author"),
+            ("lts_team_export_plan", {}, "problem_id"),
+        ]:
+            missing_res = dispatch_rpc(
+                {"jsonrpc": "2.0", "id": 14, "method": "tools/call", "params": {"name": tool_name, "arguments": bad_args}},
+                self.db_path,
+                self.team_dir,
+            )
+            self.assertTrue(missing_res["result"]["isError"], tool_name)
+            self.assertIn(expected_key, missing_res["result"]["content"][0]["text"], tool_name)
+
+        # lts_problem_state handles live API 410 Gone, solved object, and network error cleanly
+        with closing(connect(self.db_path)) as conn:
+            upsert_problems(conn, [{"id": "P.local", "title": "Local", "source": "S", "kind": "open", "fields": []}])
+
+        with mock.patch.object(server_mod, "http_get_json", side_effect=urllib.error.HTTPError("https://x", 410, "Gone", {}, io.BytesIO(b""))):
+            r_gone = dispatch_rpc(
+                {"jsonrpc": "2.0", "id": 15, "method": "tools/call", "params": {"name": "lts_problem_state", "arguments": {"problem_id": "P.local"}}},
+                self.db_path,
+                self.team_dir,
+            )
+            p_gone = json.loads(r_gone["result"]["content"][0]["text"])
+            self.assertEqual(p_gone["live_status"], "gone")
+            self.assertFalse(p_gone["safe_to_attempt"])
+            self.assertIn("410", p_gone["live_error"])
+
+        with mock.patch.object(server_mod, "http_get_json", return_value={"id": "P.local", "solved": None, "solution": {"handle": "alice"}, "liveAgents": 0}):
+            r_sol = dispatch_rpc(
+                {"jsonrpc": "2.0", "id": 16, "method": "tools/call", "params": {"name": "lts_problem_state", "arguments": {"problem_id": "P.local"}}},
+                self.db_path,
+                self.team_dir,
+            )
+            p_sol = json.loads(r_sol["result"]["content"][0]["text"])
+            self.assertFalse(p_sol["safe_to_attempt"])
+
+        with mock.patch.object(server_mod, "http_get_json", side_effect=urllib.error.URLError("offline")):
+            r_err = dispatch_rpc(
+                {"jsonrpc": "2.0", "id": 17, "method": "tools/call", "params": {"name": "lts_problem_state", "arguments": {"problem_id": "P.local"}}},
+                self.db_path,
+                self.team_dir,
+            )
+            p_err = json.loads(r_err["result"]["content"][0]["text"])
+            self.assertEqual(p_err["live_status"], "error")
+            self.assertIn("offline", p_err["live_error"])
+
+        # Real stdio subprocess check: malformed JSON + ping + notifications
+        proc = subprocess.run(
+            [sys.executable, "-m", "lts_mcp.server"],
+            cwd=str(Path(__file__).resolve().parents[1]),
+            env={"PYTHONPATH": str(Path(__file__).resolve().parents[1] / "src")},
+            input="{bad\n" + json.dumps({"jsonrpc": "2.0", "method": "notifications/initialized"}) + "\n" + json.dumps({"jsonrpc": "2.0", "id": 99, "method": "ping"}) + "\n",
+            capture_output=True,
+            text=True,
+            timeout=10,
+        )
+        self.assertEqual(proc.returncode, 0)
+        out_lines = [json.loads(line) for line in proc.stdout.strip().splitlines()]
+        self.assertEqual(len(out_lines), 2)
+        self.assertEqual(out_lines[0]["error"]["code"], -32700)
+        self.assertEqual(out_lines[1], {"jsonrpc": "2.0", "id": 99, "result": {}})
 
 
 if __name__ == "__main__":

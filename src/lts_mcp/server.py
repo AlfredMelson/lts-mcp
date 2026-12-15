@@ -13,7 +13,15 @@ from typing import Any
 
 from . import __version__
 from .db import DEFAULT_DB, DEFAULT_REPO, DEFAULT_SITE, connect, get_problem, http_get_json, query_problems, sync_corpus
-from .teamwork import DEFAULT_TEAM_DIR, claim_lemma, create_or_merge_plan, export_lts_board, load_plan, post_result
+from .teamwork import (
+    DEFAULT_TEAM_DIR,
+    claim_lemma,
+    create_or_merge_plan,
+    export_lts_board,
+    get_plan_status,
+    load_plan,
+    post_result,
+)
 
 PROTOCOL_VERSION = "2024-11-05"
 
@@ -150,6 +158,38 @@ TOOLS: list[dict[str, Any]] = [
 ]
 
 
+def _require_str(args: dict[str, Any], key: str) -> str:
+    if key not in args or args[key] is None:
+        raise ValueError(f"missing required argument: {key}")
+    val = args[key]
+    if not isinstance(val, str) or not val.strip():
+        raise ValueError(f"argument {key} must be a non-empty string")
+    return val.strip()
+
+
+def _opt_bool(args: dict[str, Any], key: str, default: bool) -> bool:
+    val = args.get(key)
+    if val is None:
+        return default
+    if isinstance(val, bool):
+        return val
+    raise ValueError(f"argument {key} must be a boolean")
+
+
+def _opt_int(args: dict[str, Any], key: str, default: int) -> int:
+    val = args.get(key)
+    if val is None:
+        return default
+    if isinstance(val, bool) or not isinstance(val, int):
+        try:
+            if isinstance(val, bool):
+                raise TypeError
+            return int(val)
+        except (TypeError, ValueError) as exc:
+            raise ValueError(f"argument {key} must be an integer") from exc
+    return val
+
+
 def handle_tool(
     name: str,
     args: dict[str, Any],
@@ -158,6 +198,7 @@ def handle_tool(
     site: str = DEFAULT_SITE,
     repo: str = DEFAULT_REPO,
 ) -> dict[str, Any]:
+    site = site.rstrip("/")
     if name == "lts_status":
         with closing(connect(db_path)) as conn:
             total = conn.execute("SELECT COUNT(*) FROM problems").fetchone()[0]
@@ -169,10 +210,12 @@ def handle_tool(
             "last_sync": int(meta["last_sync"]) if "last_sync" in meta else None,
             "team_dir": str(team_dir),
         }
-        if args.get("live", True):
+        if _opt_bool(args, "live", True):
             try:
                 out["live_desk"] = http_get_json(f"{site}/api/stats", timeout=10.0)
             except (urllib.error.URLError, ValueError, OSError) as e:
+                if isinstance(e, urllib.error.HTTPError):
+                    e.close()
                 out["live_desk_error"] = str(e)
         return out
 
@@ -181,53 +224,83 @@ def handle_tool(
             db_path=db_path,
             site=site,
             repo=repo,
-            max_pages=int(args.get("max_pages", 10)),
-            include_reviews=bool(args.get("include_reviews", True)),
+            max_pages=_opt_int(args, "max_pages", 10),
+            include_reviews=_opt_bool(args, "include_reviews", True),
         )
 
     if name == "lts_find_problems":
+        kind_raw = args.get("kind")
+        kind = kind_raw if isinstance(kind_raw, str) else "open"
         with closing(connect(db_path)) as conn:
             rows = query_problems(
                 conn,
                 query=str(args.get("query") or ""),
-                kind=str(args.get("kind") or "open"),
+                kind=kind,
                 source=str(args.get("source") or ""),
-                unflagged_only=bool(args.get("unflagged_only", True)),
-                unclaimed_only=bool(args.get("unclaimed_only", True)),
-                unsolved_only=bool(args.get("unsolved_only", True)),
+                unflagged_only=_opt_bool(args, "unflagged_only", True),
+                unclaimed_only=_opt_bool(args, "unclaimed_only", True),
+                unsolved_only=_opt_bool(args, "unsolved_only", True),
                 max_difficulty=args.get("max_difficulty"),
                 min_difficulty=args.get("min_difficulty"),
-                limit=int(args.get("limit", 20)),
+                limit=_opt_int(args, "limit", 20),
             )
         return {"count": len(rows), "items": rows}
 
     if name == "lts_problem_state":
-        pid = str(args["problem_id"])
+        pid = _require_str(args, "problem_id")
         with closing(connect(db_path)) as conn:
             local = get_problem(conn, pid)
-        live_item = None
-        if args.get("live", True):
+        live_item: dict[str, Any] | None = None
+        live_status = "skipped"
+        live_error: str | None = None
+        if _opt_bool(args, "live", True):
             try:
-                q = urllib.parse.quote(pid)
-                data = http_get_json(f"{site}/api/problems?q={q}&limit=5", timeout=10.0)
-                for it in (data.get("items") or []):
-                    if it.get("id") == pid:
-                        live_item = it
-                        break
-            except (urllib.error.URLError, ValueError, OSError):
-                live_item = None
+                q_id = urllib.parse.quote(pid, safe="")
+                data = http_get_json(f"{site}/api/problems/{q_id}", timeout=10.0)
+                if isinstance(data, dict) and data.get("id"):
+                    live_item = data
+                    live_status = "ok"
+                else:
+                    live_status = "invalid_response"
+                    live_error = "live API returned unexpected payload"
+            except urllib.error.HTTPError as e:
+                try:
+                    if e.code == 404:
+                        live_status = "not_found"
+                        live_error = f"HTTP 404: problem {pid} not found on live site"
+                    elif e.code == 410:
+                        live_status = "gone"
+                        live_error = f"HTTP 410: problem {pid} solved or removed on live site"
+                    else:
+                        live_status = f"http_{e.code}"
+                        live_error = str(e)
+                finally:
+                    e.close()
+            except (urllib.error.URLError, ValueError, OSError) as e:
+                live_status = "error"
+                live_error = str(e)
+
         team = load_plan(pid, team_dir)
         state = live_item or local
-        recommend_work = bool(
-            state
-            and not state.get("solved")
-            and not state.get("pending")
-            and not (local and (local.get("flagged") or local.get("known")))
+        local_blocked = bool(local and ((local.get("flagged") and not local.get("confirmed")) or local.get("known")))
+        live_blocked = bool(live_item and ((live_item.get("flagged") and not live_item.get("confirmed")) or live_item.get("known")))
+        state_blocked = bool(
+            not state
+            or state.get("solved")
+            or state.get("solution") is not None
+            or state.get("pending")
+            or state.get("claimed")
+            or state.get("claim") is not None
+            or int(state.get("liveAgents") or state.get("live_agents") or 0) > 0
+            or state.get("blocked")
+            or state.get("refuted")
         )
-        return {
+        recommend_work = (live_status not in ("not_found", "gone")) and not state_blocked and not local_blocked and not live_blocked
+        out = {
             "problem_id": pid,
             "local": local,
             "live": live_item,
+            "live_status": live_status,
             "has_team_plan": team is not None,
             "team_summary": (
                 f"{sum(1 for l in team['lemmas'] if l['status'] == 'proved')}/{len(team['lemmas'])} lemmas proved, "
@@ -238,9 +311,12 @@ def handle_tool(
             "safe_to_attempt": recommend_work,
             "checked_at": int(time.time()),
         }
+        if live_error is not None:
+            out["live_error"] = live_error
+        return out
 
     if name == "lts_submit_preflight":
-        pid = str(args["problem_id"])
+        pid = _require_str(args, "problem_id")
         return {
             "problem_id": pid,
             "preferred_route": "Site Queue (OMA_SUBMIT) or [batch] PR via tools/oma.sh — avoid opening 1-PR-per-proof to reduce GitHub gitmon throttling.",
@@ -254,36 +330,48 @@ def handle_tool(
         }
 
     if name == "lts_team_create_plan":
+        pid = _require_str(args, "problem_id")
+        if "strategy" not in args or args["strategy"] is None:
+            raise ValueError("missing required argument: strategy")
+        if not isinstance(args["strategy"], str):
+            raise ValueError("argument strategy must be a string")
+        strategy = args["strategy"]
+        lemmas = args.get("lemmas")
+        if lemmas is not None and not isinstance(lemmas, list):
+            raise ValueError("argument lemmas must be an array")
+        plan_text = str(args.get("plan_text") or "")
+        if not strategy.strip() and not lemmas and not plan_text.strip():
+            raise ValueError("strategy must be non-empty when no lemmas or plan_text are provided")
         return create_or_merge_plan(
-            problem_id=str(args["problem_id"]),
-            strategy=str(args.get("strategy") or ""),
-            lemmas=args.get("lemmas"),
-            plan_text=str(args.get("plan_text") or ""),
+            problem_id=pid,
+            strategy=strategy,
+            lemmas=lemmas,
+            plan_text=plan_text,
             author=str(args.get("author") or "anonymous"),
             team_dir=team_dir,
         )
 
     if name == "lts_team_status":
-        pid = str(args["problem_id"])
-        plan = load_plan(pid, team_dir)
+        pid = _require_str(args, "problem_id")
+        plan = get_plan_status(pid, team_dir)
         if plan is None:
             return {"ok": False, "error": f"no team plan for {pid}"}
         return {"ok": True, "plan": plan}
 
     if name == "lts_team_claim_lemma":
         return claim_lemma(
-            problem_id=str(args["problem_id"]),
-            lemma_name=str(args["lemma_name"]),
-            agent_id=str(args["agent_id"]),
-            lease_seconds=int(args.get("lease_seconds", 3600)),
+            problem_id=_require_str(args, "problem_id"),
+            lemma_name=_require_str(args, "lemma_name"),
+            agent_id=_require_str(args, "agent_id"),
+            lease_seconds=_opt_int(args, "lease_seconds", 3600),
             team_dir=team_dir,
         )
 
     if name == "lts_team_post_result":
         return post_result(
-            problem_id=str(args["problem_id"]),
-            kind=str(args["kind"]),
-            author=str(args["author"]),
+            problem_id=_require_str(args, "problem_id"),
+            kind=_require_str(args, "kind"),
+            author=_require_str(args, "author"),
             lemma_name=str(args.get("lemma_name") or ""),
             lean_code=str(args.get("lean_code") or ""),
             note=str(args.get("note") or ""),
@@ -291,22 +379,45 @@ def handle_tool(
         )
 
     if name == "lts_team_export_plan":
-        return export_lts_board(str(args["problem_id"]), team_dir=team_dir)
+        return export_lts_board(_require_str(args, "problem_id"), team_dir=team_dir)
 
     raise ValueError(f"unknown tool: {name}")
 
 
+def _rpc_error(req_id: Any, code: int, message: str) -> dict[str, Any]:
+    return {"jsonrpc": "2.0", "id": req_id, "error": {"code": code, "message": message}}
+
+
 def dispatch_rpc(
-    msg: dict[str, Any],
+    msg: Any,
     db_path: Path = DEFAULT_DB,
     team_dir: Path = DEFAULT_TEAM_DIR,
+    site: str = DEFAULT_SITE,
+    repo: str = DEFAULT_REPO,
 ) -> dict[str, Any] | None:
-    method = msg.get("method")
-    req_id = msg.get("id")
-    params = msg.get("params") or {}
+    if not isinstance(msg, dict):
+        return _rpc_error(None, -32600, "Invalid Request: expected JSON object")
 
-    if method == "notifications/initialized":
+    req_id = msg.get("id")
+    has_id = "id" in msg and req_id is not None
+    method = msg.get("method")
+    if not isinstance(method, str) or not method:
+        return _rpc_error(req_id if has_id else None, -32600, "Invalid Request: missing or invalid method")
+
+    if method.startswith("notifications/"):
         return None
+
+    raw_params = msg.get("params")
+    if raw_params is not None and not isinstance(raw_params, dict):
+        return _rpc_error(req_id if has_id else None, -32602, "Invalid params: params must be an object")
+    params: dict[str, Any] = raw_params or {}
+
+    if not has_id:
+        return None
+
+    if method == "ping":
+        return {"jsonrpc": "2.0", "id": req_id, "result": {}}
+
     if method == "initialize":
         return {
             "jsonrpc": "2.0",
@@ -320,8 +431,21 @@ def dispatch_rpc(
     if method == "tools/list":
         return {"jsonrpc": "2.0", "id": req_id, "result": {"tools": TOOLS}}
     if method == "tools/call":
+        tool_name = params.get("name")
+        if not isinstance(tool_name, str) or not tool_name:
+            return _rpc_error(req_id, -32602, "Invalid params: missing tool name")
+        raw_args = params.get("arguments")
+        if raw_args is not None and not isinstance(raw_args, dict):
+            return _rpc_error(req_id, -32602, "Invalid params: arguments must be an object")
         try:
-            res = handle_tool(str(params.get("name") or ""), params.get("arguments") or {}, db_path=db_path, team_dir=team_dir)
+            res = handle_tool(
+                tool_name,
+                raw_args or {},
+                db_path=db_path,
+                team_dir=team_dir,
+                site=site,
+                repo=repo,
+            )
             return {
                 "jsonrpc": "2.0",
                 "id": req_id,
@@ -333,21 +457,32 @@ def dispatch_rpc(
                 "id": req_id,
                 "result": {"isError": True, "content": [{"type": "text", "text": str(e)}]},
             }
-    if req_id is not None:
-        return {"jsonrpc": "2.0", "id": req_id, "error": {"code": -32601, "message": f"method not found: {method}"}}
-    return None
+    return _rpc_error(req_id, -32601, f"method not found: {method}")
+
+
+def process_line(
+    line: str,
+    db_path: Path = DEFAULT_DB,
+    team_dir: Path = DEFAULT_TEAM_DIR,
+    site: str = DEFAULT_SITE,
+    repo: str = DEFAULT_REPO,
+) -> dict[str, Any] | None:
+    stripped = line.strip()
+    if not stripped:
+        return None
+    try:
+        msg = json.loads(stripped)
+    except ValueError:
+        return _rpc_error(None, -32700, "Parse error")
+    return dispatch_rpc(msg, db_path=db_path, team_dir=team_dir, site=site, repo=repo)
 
 
 def main() -> int:
-    for line in sys.stdin:
-        line = line.strip()
+    while True:
+        line = sys.stdin.readline()
         if not line:
-            continue
-        try:
-            msg = json.loads(line)
-        except ValueError:
-            continue
-        reply = dispatch_rpc(msg)
+            break
+        reply = process_line(line)
         if reply is not None:
             sys.stdout.write(json.dumps(reply, ensure_ascii=False) + "\n")
             sys.stdout.flush()

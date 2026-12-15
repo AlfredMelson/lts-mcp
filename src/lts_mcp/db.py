@@ -45,8 +45,9 @@ def http_get_json(url: str, timeout: float = 20.0) -> Any:
 
 def connect(db_path: Path = DEFAULT_DB) -> sqlite3.Connection:
     db_path.parent.mkdir(parents=True, exist_ok=True)
-    conn = sqlite3.connect(str(db_path))
+    conn = sqlite3.connect(str(db_path), timeout=30.0)
     conn.row_factory = sqlite3.Row
+    conn.execute("PRAGMA busy_timeout=30000")
     conn.execute("PRAGMA journal_mode=WAL")
     conn.execute("PRAGMA synchronous=NORMAL")
     init_schema(conn)
@@ -113,7 +114,7 @@ def init_schema(conn: sqlite3.Connection) -> None:
 
 
 def upsert_problems(conn: sqlite3.Connection, items: list[dict[str, Any]], now: int | None = None) -> int:
-    ts = int(now or time.time())
+    ts = int(time.time() if now is None else now)
     rows = []
     for item in items:
         pid = item.get("id")
@@ -170,27 +171,58 @@ def upsert_problems(conn: sqlite3.Connection, items: list[dict[str, Any]], now: 
     return len(rows)
 
 
+def _extract_review_reason(val: Any) -> str:
+    if isinstance(val, dict):
+        return str(val.get("reason") or val.get("why") or "")
+    return str(val or "")
+
+
+def _collect_review_maps(
+    open_review: dict[str, Any] | None = None,
+    community_review: dict[str, Any] | None = None,
+) -> tuple[dict[str, str], dict[str, str], set[str]]:
+    flagged: dict[str, str] = {}
+    known: dict[str, str] = {}
+    confirmed: set[str] = set()
+    # Process community_review first so maintainer open_review entries take precedence.
+    for doc in (community_review or {}, open_review or {}):
+        if not isinstance(doc, dict):
+            continue
+        raw_flagged = doc.get("flagged")
+        if isinstance(raw_flagged, dict):
+            for pid, val in raw_flagged.items():
+                if not isinstance(pid, str) or not pid:
+                    continue
+                reason = _extract_review_reason(val)
+                if reason or pid not in flagged:
+                    flagged[pid] = reason
+        raw_known = doc.get("known")
+        if isinstance(raw_known, dict):
+            for pid, val in raw_known.items():
+                if not isinstance(pid, str) or not pid:
+                    continue
+                reason = _extract_review_reason(val)
+                if reason or pid not in known:
+                    known[pid] = reason
+        raw_confirmed = doc.get("confirmed")
+        if isinstance(raw_confirmed, dict):
+            for pid in raw_confirmed.keys():
+                if isinstance(pid, str) and pid:
+                    confirmed.add(pid)
+    return flagged, known, confirmed
+
+
 def apply_review_maps(
     conn: sqlite3.Connection,
     open_review: dict[str, Any] | None = None,
     community_review: dict[str, Any] | None = None,
+    *,
+    reset_existing: bool = True,
 ) -> dict[str, int]:
-    flagged: dict[str, str] = {}
-    known: dict[str, str] = {}
-    confirmed: set[str] = set()
-    for doc in (open_review or {}, community_review or {}):
-        if not isinstance(doc, dict):
-            continue
-        for pid, val in (doc.get("flagged") or {}).items():
-            reason = val.get("reason", "") if isinstance(val, dict) else str(val)
-            flagged[pid] = reason
-        for pid, val in (doc.get("known") or {}).items():
-            reason = val.get("reason", "") if isinstance(val, dict) else str(val)
-            known[pid] = reason
-        for pid in (doc.get("confirmed") or {}).keys():
-            confirmed.add(pid)
+    flagged, known, confirmed = _collect_review_maps(open_review, community_review)
 
-    conn.execute("UPDATE problems SET flagged=0, known=0, confirmed=0, review_note=''")
+    if reset_existing:
+        conn.execute("UPDATE problems SET flagged=0, known=0, confirmed=0, review_note=''")
     if flagged:
         conn.executemany(
             "UPDATE problems SET flagged=1, review_note=? WHERE id=?",
@@ -219,59 +251,124 @@ def sync_corpus(
     include_reviews: bool = True,
 ) -> dict[str, Any]:
     """Incrementally sync public problem metadata + review flags into local SQLite."""
+    site = site.rstrip("/")
+    page_size = max(1, min(int(page_size), 200))
+    max_pages = max(0, int(max_pages))
     now = int(time.time())
-    stats = http_get_json(f"{site}/api/stats")
+    raw_stats = http_get_json(f"{site}/api/stats")
+    stats = raw_stats if isinstance(raw_stats, dict) else {}
     total_synced = 0
     pages_fetched = 0
 
     with closing(connect(db_path)) as conn:
         for page in range(1, max_pages + 1):
-            url = f"{site}/api/problems?limit={page_size}&page={page}"
+            offset = (page - 1) * page_size
+            url = f"{site}/api/problems?kind=all&limit={page_size}&offset={offset}"
             data = http_get_json(url)
             items = data.get("items") if isinstance(data, dict) else None
             if not isinstance(items, list) or not items:
                 break
             total_synced += upsert_problems(conn, items, now=now)
             pages_fetched += 1
-            if len(items) < page_size:
+            total_available = data.get("total") if isinstance(data, dict) else None
+            if len(items) < page_size or (isinstance(total_available, int) and offset + len(items) >= total_available):
                 break
 
-        review_counts = {"flagged": 0, "known": 0, "confirmed": 0}
+        review_counts: dict[str, int] | None = None
+        reviews_synced = False
+        review_errors: list[str] = []
+        meta_rows = [
+            ("last_sync", str(now)),
+            ("site", site),
+            ("stats_json", json.dumps(stats)),
+        ]
+
         if include_reviews:
-            open_rev, comm_rev = {}, {}
+            open_rev: dict[str, Any] = {}
+            comm_rev: dict[str, Any] = {}
+            open_ok = False
+            comm_ok = False
             for name, target in (("open_review.json", "open"), ("community_review.json", "comm")):
                 try:
                     doc = http_get_json(f"https://raw.githubusercontent.com/{repo}/main/content/{name}")
+                    if not isinstance(doc, dict):
+                        raise ValueError(f"invalid JSON object in {name}")
                     if target == "open":
                         open_rev = doc
+                        open_ok = True
                     else:
                         comm_rev = doc
-                except (urllib.error.URLError, ValueError, OSError):
-                    pass
-            review_counts = apply_review_maps(conn, open_rev, comm_rev)
+                        comm_ok = True
+                except (urllib.error.URLError, ValueError, OSError) as exc:
+                    if isinstance(exc, urllib.error.HTTPError):
+                        exc.close()
+                    review_errors.append(f"{name}: {exc}")
 
-        conn.executemany(
-            "INSERT OR REPLACE INTO meta(key, value) VALUES (?, ?)",
-            [
-                ("last_sync", str(now)),
-                ("site", site),
-                ("stats_json", json.dumps(stats)),
-                ("review_counts_json", json.dumps(review_counts)),
-            ],
-        )
+            if open_ok and comm_ok:
+                review_counts = apply_review_maps(conn, open_rev, comm_rev, reset_existing=True)
+                reviews_synced = True
+                meta_rows.append(("review_counts_json", json.dumps(review_counts)))
+            elif open_ok or comm_ok:
+                # Preserve existing review flags from the source that failed instead of wiping them.
+                apply_review_maps(
+                    conn,
+                    open_rev if open_ok else None,
+                    comm_rev if comm_ok else None,
+                    reset_existing=False,
+                )
+
+        if review_counts is None:
+            existing_meta = conn.execute(
+                "SELECT value FROM meta WHERE key = 'review_counts_json'"
+            ).fetchone()
+            if existing_meta:
+                try:
+                    parsed = json.loads(existing_meta["value"])
+                    if isinstance(parsed, dict):
+                        review_counts = {
+                            "flagged": int(parsed.get("flagged", 0)),
+                            "known": int(parsed.get("known", 0)),
+                            "confirmed": int(parsed.get("confirmed", 0)),
+                        }
+                except (ValueError, TypeError):
+                    review_counts = None
+            if review_counts is None:
+                row = conn.execute(
+                    "SELECT COALESCE(SUM(flagged), 0), COALESCE(SUM(known), 0), COALESCE(SUM(confirmed), 0) FROM problems"
+                ).fetchone()
+                review_counts = {"flagged": int(row[0]), "known": int(row[1]), "confirmed": int(row[2])}
+
+        conn.executemany("INSERT OR REPLACE INTO meta(key, value) VALUES (?, ?)", meta_rows)
         conn.commit()
         total_rows = conn.execute("SELECT COUNT(*) FROM problems").fetchone()[0]
 
-    return {
+    out: dict[str, Any] = {
         "db_path": str(db_path),
         "synced_items": total_synced,
         "pages_fetched": pages_fetched,
         "total_indexed": total_rows,
         "review_counts": review_counts,
+        "reviews_synced": reviews_synced,
         "desk_online": stats.get("deskOnline"),
         "live_agents": stats.get("liveAgents"),
         "synced_at": now,
     }
+    if review_errors:
+        out["review_errors"] = review_errors
+    return out
+
+
+def _escape_like(value: str) -> str:
+    return value.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+
+
+def _fts_match_query(raw: str) -> str:
+    """Convert an arbitrary user query string into a syntax-safe FTS5 MATCH expression."""
+    cleaned = raw.replace("\x00", "").strip()
+    if not cleaned or not any(ch.isalnum() for ch in cleaned):
+        return ""
+    tokens = cleaned.split()
+    return " ".join('"' + tok.replace('"', '""') + '"' for tok in tokens if tok)
 
 
 def query_problems(
@@ -289,16 +386,17 @@ def query_problems(
     limit = max(1, min(int(limit), 100))
     where = []
     params: list[Any] = []
-    if kind:
+    if kind and kind != "all":
         where.append("p.kind = ?")
         params.append(kind)
-    if source:
-        where.append("p.source LIKE ?")
-        params.append(f"%{source}%")
+    clean_source = source.replace("\x00", "")
+    if clean_source:
+        where.append("p.source LIKE ? ESCAPE '\\'")
+        params.append(f"%{_escape_like(clean_source)}%")
     if unsolved_only:
         where.append("p.solved = 0 AND p.pending = 0")
     if unflagged_only:
-        where.append("p.flagged = 0 AND p.known = 0")
+        where.append("(p.flagged = 0 OR p.confirmed = 1) AND p.known = 0")
     if unclaimed_only:
         where.append("p.claimed = 0 AND p.live_agents = 0")
     if max_difficulty is not None:
@@ -309,7 +407,19 @@ def query_problems(
         params.append(float(min_difficulty))
 
     where_sql = ("WHERE " + " AND ".join(where)) if where else ""
-    if query.strip():
+    clean_query = query.replace("\x00", "").strip()
+    if not clean_query:
+        sql = f"""
+            SELECT p.* FROM problems p
+            {where_sql}
+            ORDER BY p.difficulty IS NULL, p.difficulty ASC, p.id ASC
+            LIMIT ?
+        """
+        rows = conn.execute(sql, [*params, limit]).fetchall()
+        return [row_to_dict(r) for r in rows]
+
+    fts_query = _fts_match_query(clean_query)
+    if fts_query:
         sql = f"""
             SELECT p.* FROM problems p
             JOIN problems_fts f ON f.rowid = p.rowid
@@ -317,17 +427,32 @@ def query_problems(
             ORDER BY p.difficulty IS NULL, p.difficulty ASC, p.id ASC
             LIMIT ?
         """
-        params.extend([query.strip(), limit])
-    else:
-        sql = f"""
-            SELECT p.* FROM problems p
-            {where_sql}
-            ORDER BY p.difficulty IS NULL, p.difficulty ASC, p.id ASC
-            LIMIT ?
-        """
-        params.append(limit)
+        try:
+            rows = conn.execute(sql, [*params, fts_query, limit]).fetchall()
+            return [row_to_dict(r) for r in rows]
+        except sqlite3.OperationalError:
+            pass
 
-    rows = conn.execute(sql, params).fetchall()
+    # Fallback to parameterized LIKE matching for pure symbol queries (e.g. "≠") or exotic FTS5 issues.
+    like_clauses = []
+    like_params: list[Any] = list(params)
+    tokens = clean_query.split() if fts_query else [clean_query]
+    for tok in tokens:
+        pat = f"%{_escape_like(tok)}%"
+        like_clauses.append(
+            "(p.id LIKE ? ESCAPE '\\' OR p.title LIKE ? ESCAPE '\\' OR p.source LIKE ? ESCAPE '\\' "
+            "OR p.fields_json LIKE ? ESCAPE '\\' OR p.excerpt LIKE ? ESCAPE '\\')"
+        )
+        like_params.extend([pat, pat, pat, pat, pat])
+    combined_where = where + like_clauses
+    fallback_where_sql = "WHERE " + " AND ".join(combined_where)
+    sql = f"""
+        SELECT p.* FROM problems p
+        {fallback_where_sql}
+        ORDER BY p.difficulty IS NULL, p.difficulty ASC, p.id ASC
+        LIMIT ?
+    """
+    rows = conn.execute(sql, [*like_params, limit]).fetchall()
     return [row_to_dict(r) for r in rows]
 
 

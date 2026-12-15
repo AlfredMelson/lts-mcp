@@ -9,107 +9,531 @@ comments.
 
 from __future__ import annotations
 
+import fcntl
 import json
 import os
 import re
+import tempfile
 import time
+from contextlib import contextmanager
 from pathlib import Path
-from typing import Any
+from typing import Any, Iterator
 
 DEFAULT_TEAM_DIR = Path(os.environ.get("LTS_TEAM_DIR", Path.home() / ".cache" / "lts-mcp" / "teams"))
 DEFAULT_LEASE_SECONDS = 3600
 
-# Mirrors Left to Solve's lib/snippet.ts / tools/lint.py forbidden Lean constructs (outside comments).
+# Mirrors Left to Solve's lib/snippet.ts and tools/lint.py forbidden Lean constructs (outside comments).
 FORBIDDEN_PATTERNS: list[tuple[str, re.Pattern[str]]] = [
     ("sorry", re.compile(r"\bsorry\b")),
+    ("admit", re.compile(r"\badmit\b")),
+    ("axiom", re.compile(r"\baxioms?\b")),
     ("sorryAx", re.compile(r"\bsorryAx\b")),
     ("native_decide", re.compile(r"\bnative_decide\b")),
-    ("import", re.compile(r"(?m)^\s*import\b")),
-    ("forbidden #eval/#check/#print", re.compile(r"(?m)^\s*#(?:eval|check|print|reduce)\b")),
-    ("implemented_by/extern attribute", re.compile(r"@\[[^\]]*\b(?:implemented_by|extern)\b")),
-    ("macro_rules", re.compile(r"\bmacro_rules\b")),
-    ("run_tac/run_meta", re.compile(r"\b(?:run_tac|run_meta)\b")),
-    ("unsafeBaseIO/BaseIO", re.compile(r"\b(?:unsafeBaseIO|BaseIO)\b")),
-    ("skipKernelTC", re.compile(r"skipKernelTC")),
-    ("ofReduceBool", re.compile(r"\bofReduceBool\b")),
-    ("dbgTrace", re.compile(r"\bdbgTrace\b")),
+    ("unsafe", re.compile(r"\bunsafe\b")),
+    ("partial", re.compile(r"\bpartial\b")),
+    ("opaque", re.compile(r"\bopaque\b")),
+    ("import", re.compile(r"\bimport\b")),
+    ("export", re.compile(r"\bexport\b")),
+    ("forbidden #command", re.compile(
+        r"#(?:eval|print|check|reduce|exit|guard|help|lint|find|synth|where|show|time|output|widget|html|"
+        r"norm_num|simp|conv|parse|test|explode|long_names|search|loogle|leansearch|moogle|import|"
+        r"min_imports|unused|sample|allow|define|stop|count_heartbeats|adaptation_note|align|mathlib|"
+        r"tactic|kernel|compile|leanchecker|version|guard_msgs|trans|redundant)\w*"
+    )),
+    ("implemented_by/extern/attribute", re.compile(r"\b(?:implemented_by|extern|attribute)\b")),
+    ("macro", re.compile(r"\bmacro\w*")),
+    ("syntax", re.compile(r"\bsyntax\w*")),
+    ("elab", re.compile(r"\belab\w*")),
+    ("notation/fixity", re.compile(r"\b(?:notation\w*|infix[lr]?|prefix|postfix)\b")),
+    ("initialize", re.compile(r"\b(?:builtin_)?initialize\b")),
+    ("run_tac/run_meta/run_cmd", re.compile(r"\brun_(?:cmd|elab|meta|tac)\w*")),
+    ("run_ command", re.compile(r"(?m)^\s*run_\w+|\bin\s+run_\w+")),
+    ("by_elab/declare", re.compile(r"\b(?:by_elab|declare_\w+|d?simproc\w*|register_\w+)\b")),
+    ("meta", re.compile(r"\bmeta\b")),
+    ("IO", re.compile(r"\bIO\b")),
+    ("BaseIO/EIO", re.compile(r"\b(?:Base|E)IO\b")),
+    ("unsafeIO", re.compile(r"\bunsafe\w*IO\b")),
+    ("MessageData", re.compile(r"MessageData")),
+    ("MonadLog", re.compile(r"\b(?:MonadLog|logMessage)\b")),
+    ("ElabM/MetaM", re.compile(r"\b(?:CommandElabM|CoreM|TermElabM|MetaM|TacticM)\b")),
+    ("Name printer", re.compile(r"\b(?:Repr|ToString|ToFormat)\s*\(?\s*(?:(?:List|Array)\s*\(?\s*)?(?:Lean\.)?Name\b")),
+    ("addDecl/withOptions", re.compile(r"\b(?:addDecl\w*|withOptions)\b")),
+    ("skipKernel", re.compile(r"\bskipKernel\w*")),
+    ("debug.", re.compile(r"\bdebug\.")),
+    ("dbg", re.compile(r"\bdbg\w*")),
+    ("reduceBool/ofReduceBool", re.compile(r"\b(?:reduceBool|reduceNat|ofReduceBool|ofReduceNat|trustCompiler)\b")),
+    ("Elab", re.compile(r"\bElab\b")),
+    ("Lean compiler/meta", re.compile(r"\bLean\.(?:Elab|Meta|Compiler|Environment|IR|ofReduceBool|trustCompiler)\b")),
+    ("decide := true", re.compile(r"\bdecide\s*:=\s*true")),
 ]
 
-DECL_RE = re.compile(r"\b(?:private\s+)?(?:lemma|theorem)\s+([A-Za-z_][A-Za-z0-9_']*)\b")
-PLAN_LEMMA_RE = re.compile(
-    r"^\s*(?:[-*]\s+)?(?:private\s+)?(?:lemma|theorem)\s+([A-Za-z_][A-Za-z0-9_']*)\s*(.*?)(?:\s*--\s*(.*))?$"
+_SAFE_SET_OPTIONS = frozenset({
+    "maxHeartbeats",
+    "maxRecDepth",
+    "synthInstance.maxHeartbeats",
+    "synthInstance.maxSize",
+})
+
+DECL_RE = re.compile(
+    r"\b(?:(?:private|protected|noncomputable)\s+)*(?:lemma|theorem)\s+"
+    r"(?:«[^»\n]+»|[A-Za-z_][A-Za-z0-9_']*(?:\.[A-Za-z_][A-Za-z0-9_']*)*)"
 )
+PLAN_START_RE = re.compile(
+    r"^\s*(?:[-*]\s+)?(?:(?:private|protected|noncomputable)\s+)*(?:lemma|theorem)\s+([A-Za-z_][A-Za-z0-9_']*)\b(.*)$"
+)
+
+# Lean 4 lexical scanner helpers (kept aligned with open-math-agents/tools/lint.py).
+_LEAN_WS = " \t\r\n"
+_LEAN_OPEN, _LEAN_CLOSE = "([{\u27e8,", ")]}\u27e9"
+_LEAN_LETTERLIKE = (
+    (0x3B1, 0x3C9), (0x391, 0x3A9), (0x3CA, 0x3FB), (0x1F00, 0x1FFE),
+    (0x2100, 0x214F), (0x1D49C, 0x1D59F), (0xC0, 0xFF), (0x100, 0x17F),
+)
+_LEAN_SUBSCRIPT = ((0x2080, 0x2089), (0x2090, 0x209C), (0x1D62, 0x1D6A), (0x2C7C, 0x2C7C))
+_LEAN_HEX = "0123456789abcdefABCDEF"
+
+
+def _lean_letterlike(c: str) -> bool:
+    v = ord(c)
+    if v in (0x3BB, 0x3A0, 0x3A3, 0xD7, 0xF7):
+        return False
+    return any(a <= v <= b for a, b in _LEAN_LETTERLIKE)
+
+
+def _lean_id_first(c: str) -> bool:
+    return ("a" <= c <= "z") or ("A" <= c <= "Z") or c == "_" or (c > "\x7f" and _lean_letterlike(c))
+
+
+def _lean_id_rest(c: str) -> bool:
+    return (
+        _lean_id_first(c)
+        or "0" <= c <= "9"
+        or c in "'!?"
+        or (c > "\x7f" and any(a <= ord(c) <= b for a, b in _LEAN_SUBSCRIPT))
+    )
+
+
+def _lean_number_end(s: str, j: int) -> int:
+    n, digits = len(s), "0123456789"
+    if s[j] == "0" and j + 1 < n and s[j + 1] in "bBoOxX":
+        digits = {"b": "01", "o": "01234567", "x": "0123456789abcdefABCDEF"}[s[j + 1].lower()]
+        j += 2
+        while j < n and (s[j] == "_" or s[j] in digits):
+            j += 1
+        return j
+    j += 1
+    while j < n and (s[j] == "_" or s[j] in digits):
+        j += 1
+    if s.startswith("..", j):
+        return j
+    if s.startswith(".", j):
+        j += 1
+        while j < n and (s[j] == "_" or s[j] in digits):
+            j += 1
+    if j < n and s[j] in "eE":
+        k = j + 2 if j + 1 < n and s[j + 1] in "+-" else j + 1
+        if k < n and s[k] in digits:
+            j = k
+            while j < n and (s[j] == "_" or s[j] in digits):
+                j += 1
+    return j
+
+
+def _lean_before(s: str, i: int, p: int, prev: str) -> str:
+    if p == 0 or s[p - 1] in _LEAN_WS:
+        return "space"
+    if p == i:
+        return "space" if prev == "start" else prev
+    k = p
+    while k > i and (_lean_id_rest(s[k - 1]) or s[k - 1] == "."):
+        k -= 1
+    if k == p:
+        return "symbol"
+    last, j = ("space" if prev == "start" else prev) if k == i else "symbol", k
+    while j < p:
+        c = s[j]
+        if _lean_id_first(c):
+            j += 1
+            while j < len(s) and (_lean_id_rest(s[j]) or (s[j] == "." and j + 1 < len(s) and _lean_id_first(s[j + 1]))):
+                j += 1
+            if j > p:
+                return "ident"
+            last = "ident"
+        elif "0" <= c <= "9":
+            j, last = _lean_number_end(s, j), "number"
+        else:
+            j, last = j + 1, "symbol"
+    return last
+
+
+def _lean_char_lit_end(s: str, p: int) -> int:
+    n, j = len(s), p + 1
+    if j >= n:
+        return -1
+    if s[j] == "\\":
+        j += 1
+        if j < n and s[j] in "\\\"'rnt":
+            j += 1
+        elif s.startswith("x", j) and len(s[j + 1 : j + 3]) == 2 and all(c in _LEAN_HEX for c in s[j + 1 : j + 3]):
+            j += 3
+        elif s.startswith("u", j) and len(s[j + 1 : j + 5]) == 4 and all(c in _LEAN_HEX for c in s[j + 1 : j + 5]):
+            j += 5
+        else:
+            return -1
+    else:
+        j += 1
+    return j + 1 if s.startswith("'", j) else -1
+
+
+def _lean_char_error_at(s: str, p: int) -> int:
+    n, j = len(s), p + 1
+    if j >= n:
+        return n
+    j += 1
+    if s[j - 1] == "\\":
+        if j >= n:
+            return n
+        if s[j] in "\\\"'rnt":
+            j += 1
+        elif s[j] in "xu":
+            for j in range(j + 1, j + (3 if s[j] == "x" else 5)):
+                if j >= n or s[j] not in _LEAN_HEX:
+                    return min(j, n)
+            j += 1
+        else:
+            return j
+    return min(j + 1, n)
+
+
+def _lean_starts_special(s: str, a: int, b: int) -> bool:
+    for q in range(a, min(b, len(s))):
+        c = s[q]
+        if c in "'\"\u00ab\u00bb`" or s.startswith(("--", "/-"), q):
+            return True
+        if c == "r":
+            k = q + 1
+            while s.startswith("#", k):
+                k += 1
+            if s.startswith('"', k):
+                return True
+    return False
+
+
+def _lean_same_after(s: str, p: int, e: int, budget: list[int] | None = None) -> bool:
+    budget = budget or [64]
+    n = len(s)
+    while True:
+        budget[0] -= 1
+        if budget[0] < 0 or _lean_starts_special(s, p + 1, e):
+            return False
+        if e >= n:
+            return True
+        c = s[e]
+        if not (_lean_id_rest(s[e - 1]) and _lean_id_rest(c)):
+            return True
+        if c == "'":
+            if s.startswith("''", e):
+                return (
+                    _lean_same_after(s, e + 1, e + 2, budget)
+                    and _lean_char_lit_end(s, e + 1) < 0
+                    and _lean_same_after(s, e + 1, _lean_char_error_at(s, e + 1), budget)
+                )
+            if _lean_char_lit_end(s, e) > 0:
+                return False
+            p, e = e, _lean_char_error_at(s, e)
+        elif c == "r" and s[e + 1 : e + 2] in ("#", '"'):
+            return False
+        elif _lean_id_first(c):
+            return True
+        elif "0" <= c <= "9":
+            e = _lean_number_end(s, e)
+            p = e - 1
+        else:
+            p, e = e, e + 1
+
+
+def _lean_bad_escape(s: str, j: int) -> tuple[str | None, int]:
+    n = len(s)
+    c = s[j + 1] if j + 1 < n else ""
+    if c and c in "\\\"'rnt":
+        return None, j + 2
+    if c in ("x", "u") and c:
+        k = j + (4 if c == "x" else 6)
+        return (None if len(s[j + 2 : k]) == k - j - 2 and all(d in _LEAN_HEX for d in s[j + 2 : k]) else "badesc"), k
+    if c == "\n":
+        k = j + 2
+        while k < n and s[k] in _LEAN_WS:
+            if s[k] == "\n":
+                return "badesc", k
+            k += 1
+        return None, k
+    return ("interp?" if c == "{" else "badesc"), j + 2
+
+
+def _lean_interp_differs(body: str) -> bool:
+    depth, i, n = 0, 0, len(body)
+    while i < n:
+        c = body[i]
+        if c == "\\":
+            if depth:
+                return True
+            i += 2
+            continue
+        if c == "{":
+            depth += 1
+        elif c == "}" and depth:
+            depth -= 1
+        elif depth and (c in "'«" or body.startswith("--", i) or body.startswith("/-", i)):
+            return True
+        i += 1
+    return depth > 0
+
+
+def _lean_scan(s: str) -> tuple[list[tuple[int, int]], list[tuple[str, int, int]]]:
+    interest, closing = re.compile(r"--|/-|[\"'«]|r#*\""), re.compile(r"/-|-/")
+    spans: list[tuple[int, int]] = []
+    issues: list[tuple[str, int, int]] = []
+    n, i, prev = len(s), 0, "start"
+    while i < n:
+        m = interest.search(s, i)
+        if not m:
+            spans.append((i, n))
+            break
+        p, t = m.start(), m.group()
+        if p > i:
+            spans.append((i, p))
+        if t in ("--", "/-"):
+            if _lean_before(s, i, p, prev) == "symbol" and s[p - 1] not in _LEAN_OPEN + _LEAN_CLOSE:
+                issues.append(("comment?", p, len(spans)))
+            if t == "--":
+                j = s.find("\n", p)
+                i, prev = (n if j < 0 else j), "start"
+                continue
+            j, depth = p + 3, 1
+            while depth:
+                k = closing.search(s, j) if j <= n else None
+                if not k:
+                    issues.append(("open", p, len(spans)))
+                    j = n
+                    break
+                depth += 1 if k.group() == "/-" else -1
+                j = k.end()
+            i, prev = j, "start"
+        elif t == "«":
+            j = s.find("»", p + 1)
+            if j < 0:
+                issues.append(("open", p, len(spans)))
+                spans.append((p, n))
+                break
+            spans.append((p, j + 1))
+            i, prev = j + 1, "start"
+        elif t == "'" or (t[0] == "r" and _lean_before(s, i, p, prev) == "ident"):
+            before = _lean_before(s, i, p, prev)
+            if before == "ident":
+                j = p + 1
+                while j < n and _lean_id_rest(s[j]):
+                    j += 1
+                spans.append((p, j))
+                i, prev = j, "ident"
+                continue
+            if s.startswith("''", p):
+                if _lean_char_lit_end(s, p + 1) > 0 or not _lean_same_after(s, p + 1, _lean_char_error_at(s, p + 1)):
+                    issues.append(("char?", p, len(spans)))
+                spans.append((p, p + 2))
+                i, prev = p + 2, "symbol"
+                continue
+            if before == "symbol" and s[p - 1] == "]":
+                spans.append((p, p + 1))
+                i, prev = p + 1, "symbol"
+                continue
+            if before == "symbol" and s[p - 1] in _LEAN_OPEN:
+                before = "space"
+            j = _lean_char_lit_end(s, p)
+            if j < 0:
+                if before == "space":
+                    issues.append(("badchar", p, len(spans)))
+                elif not _lean_same_after(s, p, _lean_char_error_at(s, p)):
+                    issues.append(("char?", p, len(spans)))
+                spans.append((p, p + 1))
+                i, prev = p + 1, "symbol"
+                continue
+            plain = (
+                before == "symbol"
+                and j == p + 3
+                and _lean_id_first(s[p + 1])
+                and j < n
+                and s[j] in _LEAN_WS + _LEAN_CLOSE + ","
+            )
+            issues.append(("char" if before == "space" or plain else "char?", p, len(spans)))
+            spans.append((p, j))
+            i, prev = j, "start"
+        else:
+            if t[0] == "r":
+                if _lean_before(s, i, p, prev) != "space":
+                    issues.append(("raw?", p, len(spans)))
+                close = '"' + "#" * (len(t) - 2)
+                j = s.find(close, p + len(t))
+                j = j + len(close) if j >= 0 else -1
+            else:
+                j = p + 1
+                while j < n and s[j] != '"':
+                    if s[j] == "\\":
+                        bad, j = _lean_bad_escape(s, j)
+                        if bad:
+                            issues.append((bad, p, len(spans)))
+                    else:
+                        j += 1
+                if j >= n:
+                    j = -1
+                elif "{" in s[p + 1 : j] and _lean_interp_differs(s[p + 1 : j]):
+                    issues.append(("interp?", p, len(spans)))
+                if j >= 0:
+                    j += 1
+            if j < 0:
+                issues.append(("open", p, len(spans)))
+                spans.append((p, n))
+                break
+            spans.append((p, j))
+            i, prev = j, "start"
+    return spans, issues
+
+
+def _strip_comments_with_issues(code: str) -> tuple[str, list[str]]:
+    spans, issues = _lean_scan(code)
+    lex_errors: list[str] = []
+    seen: set[str] = set()
+    for kind, pos, _ in issues:
+        if kind == "char":
+            continue
+        if kind == "open":
+            what = (
+                "unterminated block comment"
+                if code.startswith("/-", pos)
+                else "unterminated «...» identifier"
+                if code.startswith("«", pos)
+                else "unterminated string literal"
+            )
+        else:
+            what = {
+                "char?": "a quote that Lean may read either as a character literal or as part of a token is not allowed",
+                "comment?": "a comment right after a symbol is not allowed: put a space before -- or /-",
+                "raw?": "raw string literals are not allowed",
+                "interp?": "a string with { that an s!/m!/f! interpolation would read differently is not allowed",
+                "badchar": "a quote that starts no valid character literal",
+                "badesc": "an invalid escape sequence in a string",
+            }.get(kind, "text Lean may read differently from this linter")
+        if what not in seen:
+            seen.add(what)
+            lex_errors.append(what)
+    # Join spans with spaces when separated by comments so adjacent tokens across `a/-c-/b` cannot paste together.
+    parts: list[str] = []
+    for idx, (a, b) in enumerate(spans):
+        if idx > 0 and a > spans[idx - 1][1]:
+            parts.append(" ")
+        parts.append(code[a:b])
+    return "".join(parts), lex_errors
 
 
 def strip_lean_comments(code: str) -> str:
     """Strip Lean line (`-- ...`) and block (`/- ... -/`) comments for safe static checks."""
-    out = []
-    i, n = 0, len(code)
-    depth = 0
-    while i < n:
-        if depth == 0 and code[i : i + 2] == "--":
-            j = code.find("\n", i)
-            if j < 0:
-                break
-            out.append("\n")
-            i = j + 1
-        elif code[i : i + 2] == "/-":
-            depth += 1
-            i += 2
-        elif depth > 0 and code[i : i + 2] == "-/":
-            depth -= 1
-            i += 2
-        elif depth == 0:
-            out.append(code[i])
-            i += 1
-        else:
-            if code[i] == "\n":
-                out.append("\n")
-            i += 1
-    return "".join(out)
+    clean, _ = _strip_comments_with_issues(code)
+    return clean
 
 
 def lint_lean_snippet(code: str) -> list[str]:
     """Check a teammate's Lean lemma snippet against LTS snippet safety rules."""
-    problems: list[str] = []
     if not code or not code.strip():
         return ["empty snippet"]
-    # Check unterminated block comment
-    opens = len(re.findall(r"/-", code))
-    closes = len(re.findall(r"-/", code))
-    if opens > closes:
-        problems.append("unterminated block comment")
-    clean = strip_lean_comments(code)
+    problems: list[str] = []
+    if "\x00" in code:
+        problems.append("forbidden NUL byte")
+    clean, lex_errors = _strip_comments_with_issues(code)
+    problems.extend(lex_errors)
+    if '"' in clean:
+        problems.append("forbidden double-quote characters (string literals) not allowed")
     if not DECL_RE.search(clean):
         problems.append("declares no lemma or theorem")
-    for label, pat in FORBIDDEN_PATTERNS:
-        if pat.search(clean):
-            problems.append(f"forbidden construct: {label}")
+    for _label, pat in FORBIDDEN_PATTERNS:
+        m = pat.search(clean)
+        if m:
+            problems.append(f"forbidden construct: {m.group(0)}")
+    for m in re.finditer(r"@\[([^\]]*)\]", clean):
+        inner = " ".join(m.group(1).split())
+        if inner not in ("simp", "local simp"):
+            problems.append(f"forbidden attribute @[{m.group(1)}] (only @[simp], @[local simp] allowed)")
+    if re.search(r"@\[(?![^\]]*\])", clean):
+        problems.append("forbidden attribute: unclosed @[")
+    for m in re.finditer(r"\bset_option\b(?:\s+(\S+)\s+(\S+)(?:\s+(in)\b)?)?", clean):
+        opt_name, opt_val, has_in = m.group(1) or "", m.group(2) or "", m.group(3)
+        if (
+            opt_name not in _SAFE_SET_OPTIONS
+            or not re.fullmatch(r"[0-9]+", opt_val)
+            or int(opt_val) <= 0
+            or not has_in
+        ):
+            msg = f"forbidden construct: set_option {opt_name} {opt_val}".strip()
+            problems.append(msg)
     return problems
 
 
-def parse_plan_text(text: str, max_items: int = 16) -> list[dict[str, str]]:
+def parse_plan_text(text: str, max_items: int = 8) -> list[dict[str, str]]:
     """Parse an LTS-style `PLAN:` block into structured subgoal lemmas."""
+    lines = text.splitlines()
+    for line in lines:
+        stripped = line.strip()
+        if not stripped:
+            continue
+        if re.match(r"^DONE\s*:", stripped, re.I):
+            return []
+        break
+
     items: list[dict[str, str]] = []
     seen: set[str] = set()
-    for line in text.splitlines():
-        m = PLAN_LEMMA_RE.match(line)
+    i, n = 0, len(lines)
+    while i < n and len(items) < max_items:
+        m = PLAN_START_RE.match(lines[i])
         if not m:
+            i += 1
             continue
         name = m.group(1)
+        raw_parts = [m.group(2)]
+        j = i + 1
+        while j < n:
+            nxt = lines[j]
+            if not nxt.strip():
+                break
+            if PLAN_START_RE.match(nxt) or re.match(r"^\s*(?:[-*]\s+|(?:PLAN|DONE)\s*:)", nxt, re.I):
+                break
+            if not re.match(r"^\s+\S", nxt):
+                break
+            raw_parts.append(nxt)
+            j += 1
+        i = j
+
         if name in seen:
             continue
-        stmt = re.sub(r":=\s*by\s+sorry\s*$", "", m.group(2).strip()).strip()
-        detail = (m.group(3) or "").strip()
+
+        code_parts: list[str] = []
+        comments: list[str] = []
+        for part in raw_parts:
+            if "--" in part:
+                before, after = part.split("--", 1)
+                code_parts.append(before)
+                if after.strip():
+                    comments.append(after.strip())
+            else:
+                code_parts.append(part)
+
+        stmt = " ".join(" ".join(code_parts).split())
+        stmt = re.sub(r"\s*:=\s*(?:by\s+)?sorry\s*$", "", stmt).strip()
+        detail = " ".join(comments).strip()
         seen.add(name)
         items.append({"name": name, "statement": stmt, "detail": detail})
-        if len(items) >= max_items:
-            break
     return items
 
 
 def _slug(problem_id: str) -> str:
-    return re.sub(r"[^A-Za-z0-9_.-]+", "_", problem_id).strip("_") or "problem"
+    return re.sub(r"[^A-Za-z0-9_.-]+", "_", problem_id).strip("._") or "problem"
 
 
 def plan_paths(problem_id: str, team_dir: Path = DEFAULT_TEAM_DIR) -> tuple[Path, Path]:
@@ -118,21 +542,83 @@ def plan_paths(problem_id: str, team_dir: Path = DEFAULT_TEAM_DIR) -> tuple[Path
     return team_dir / f"{slug}.json", team_dir / f"{slug}.md"
 
 
-def load_plan(problem_id: str, team_dir: Path = DEFAULT_TEAM_DIR) -> dict[str, Any] | None:
+@contextmanager
+def _plan_lock(problem_id: str, team_dir: Path = DEFAULT_TEAM_DIR, *, shared: bool = False) -> Iterator[None]:
+    team_dir.mkdir(parents=True, exist_ok=True)
+    lock_path = team_dir / f".{_slug(problem_id)}.lock"
+    fd = os.open(str(lock_path), os.O_CREAT | os.O_RDWR, 0o666)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_SH if shared else fcntl.LOCK_EX)
+        yield
+    finally:
+        try:
+            fcntl.flock(fd, fcntl.LOCK_UN)
+        finally:
+            os.close(fd)
+
+
+def _atomic_write_text(target: Path, content: str) -> None:
+    tmp_path: str | None = None
+    try:
+        with tempfile.NamedTemporaryFile(
+            mode="w",
+            encoding="utf-8",
+            dir=target.parent,
+            prefix=f".{target.name}.",
+            suffix=".tmp",
+            delete=False,
+        ) as fh:
+            tmp_path = fh.name
+            fh.write(content)
+        os.replace(tmp_path, target)
+        tmp_path = None
+    finally:
+        if tmp_path is not None:
+            try:
+                os.unlink(tmp_path)
+            except OSError:
+                pass
+
+
+def _load_plan_unlocked(problem_id: str, team_dir: Path = DEFAULT_TEAM_DIR) -> dict[str, Any] | None:
     jp, _ = plan_paths(problem_id, team_dir)
     if not jp.exists():
         return None
     return json.loads(jp.read_text(encoding="utf-8"))
 
 
-def save_plan(plan: dict[str, Any], team_dir: Path = DEFAULT_TEAM_DIR) -> dict[str, str]:
+def _save_plan_unlocked(plan: dict[str, Any], team_dir: Path = DEFAULT_TEAM_DIR) -> dict[str, str]:
     jp, mp = plan_paths(plan["problem_id"], team_dir)
     plan["updated_at"] = int(time.time())
-    tmp = jp.with_suffix(".json.tmp")
-    tmp.write_text(json.dumps(plan, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
-    tmp.replace(jp)
-    mp.write_text(render_markdown(plan), encoding="utf-8")
+    _atomic_write_text(jp, json.dumps(plan, indent=2, ensure_ascii=False) + "\n")
+    _atomic_write_text(mp, render_markdown(plan))
     return {"json": str(jp), "markdown": str(mp)}
+
+
+def load_plan(problem_id: str, team_dir: Path = DEFAULT_TEAM_DIR) -> dict[str, Any] | None:
+    with _plan_lock(problem_id, team_dir, shared=True):
+        return _load_plan_unlocked(problem_id, team_dir)
+
+
+def save_plan(plan: dict[str, Any], team_dir: Path = DEFAULT_TEAM_DIR) -> dict[str, str]:
+    with _plan_lock(plan["problem_id"], team_dir):
+        return _save_plan_unlocked(plan, team_dir)
+
+
+def get_plan_status(problem_id: str, team_dir: Path = DEFAULT_TEAM_DIR) -> dict[str, Any] | None:
+    """Return plan with expired leases normalized to open so callers see accurate availability."""
+    plan = load_plan(problem_id, team_dir)
+    if plan is None:
+        return None
+    now = int(time.time())
+    for item in plan.get("lemmas", []):
+        if item.get("status") == "claimed" and int(item.get("lease_until") or 0) <= now:
+            item["status"] = "open"
+            item["lease_expired"] = True
+            item["expired_claim_by"] = item.get("claimed_by")
+            item["claimed_by"] = None
+            item["lease_until"] = 0
+    return plan
 
 
 def create_or_merge_plan(
@@ -144,51 +630,59 @@ def create_or_merge_plan(
     team_dir: Path = DEFAULT_TEAM_DIR,
 ) -> dict[str, Any]:
     """Create a multi-head team plan or merge new subgoal lemmas into an existing one."""
-    now = int(time.time())
-    existing = load_plan(problem_id, team_dir)
+    problem_id = problem_id.strip()
+    if not problem_id:
+        raise ValueError("problem_id must be non-empty")
+    author = author.strip() or "anonymous"
     parsed = parse_plan_text(plan_text) if plan_text else []
     incoming = list(lemmas or []) + parsed
 
-    if existing is None:
-        plan: dict[str, Any] = {
-            "schema": "lts.teamwork.v1",
-            "problem_id": problem_id,
-            "created_at": now,
-            "updated_at": now,
-            "strategies": [{"author": author, "text": strategy.strip(), "at": now}] if strategy.strip() else [],
-            "lemmas": [],
-            "dead_ends": [],
-        }
-    else:
-        plan = existing
-        if strategy.strip():
-            plan.setdefault("strategies", []).append({"author": author, "text": strategy.strip(), "at": now})
+    with _plan_lock(problem_id, team_dir):
+        now = int(time.time())
+        existing = _load_plan_unlocked(problem_id, team_dir)
 
-    by_name = {item["name"]: item for item in plan["lemmas"]}
-    added = []
-    for item in incoming:
-        name = str(item.get("name") or "").strip()
-        if not name or name in by_name:
-            continue
-        entry = {
-            "index": len(plan["lemmas"]) + 1,
-            "name": name,
-            "statement": str(item.get("statement") or "").strip(),
-            "detail": str(item.get("detail") or "").strip(),
-            "proposed_by": author,
-            "status": "open",
-            "claimed_by": None,
-            "lease_until": 0,
-            "proved_by": None,
-            "lean_code": "",
-            "proved_at": 0,
-        }
-        plan["lemmas"].append(entry)
-        by_name[name] = entry
-        added.append(name)
+        if existing is None:
+            plan: dict[str, Any] = {
+                "schema": "lts.teamwork.v1",
+                "problem_id": problem_id,
+                "created_at": now,
+                "updated_at": now,
+                "strategies": [{"author": author, "text": strategy.strip(), "at": now}] if strategy.strip() else [],
+                "lemmas": [],
+                "dead_ends": [],
+            }
+        else:
+            plan = existing
+            if strategy.strip():
+                plan.setdefault("strategies", []).append({"author": author, "text": strategy.strip(), "at": now})
 
-    paths = save_plan(plan, team_dir)
-    return {"plan": plan, "added_lemmas": added, "paths": paths}
+        by_name = {item["name"]: item for item in plan["lemmas"]}
+        added = []
+        for item in incoming:
+            if not isinstance(item, dict):
+                continue
+            name = str(item.get("name") or "").strip()
+            if not name or name in by_name:
+                continue
+            entry = {
+                "index": len(plan["lemmas"]) + 1,
+                "name": name,
+                "statement": str(item.get("statement") or "").strip(),
+                "detail": str(item.get("detail") or "").strip(),
+                "proposed_by": author,
+                "status": "open",
+                "claimed_by": None,
+                "lease_until": 0,
+                "proved_by": None,
+                "lean_code": "",
+                "proved_at": 0,
+            }
+            plan["lemmas"].append(entry)
+            by_name[name] = entry
+            added.append(name)
+
+        paths = _save_plan_unlocked(plan, team_dir)
+        return {"plan": plan, "added_lemmas": added, "paths": paths}
 
 
 def claim_lemma(
@@ -198,26 +692,35 @@ def claim_lemma(
     lease_seconds: int = DEFAULT_LEASE_SECONDS,
     team_dir: Path = DEFAULT_TEAM_DIR,
 ) -> dict[str, Any]:
-    plan = load_plan(problem_id, team_dir)
-    if plan is None:
-        return {"ok": False, "error": f"no team plan for {problem_id}"}
-    now = int(time.time())
-    for item in plan["lemmas"]:
-        if item["name"] != lemma_name:
-            continue
-        if item["status"] == "proved":
-            return {"ok": False, "error": f"lemma {lemma_name} already proved by @{item['proved_by']}"}
-        if item["status"] == "claimed" and item["claimed_by"] != agent_id and item["lease_until"] > now:
-            return {
-                "ok": False,
-                "error": f"lemma {lemma_name} currently claimed by {item['claimed_by']} until {item['lease_until']}",
-            }
-        item["status"] = "claimed"
-        item["claimed_by"] = agent_id
-        item["lease_until"] = now + max(60, int(lease_seconds))
-        save_plan(plan, team_dir)
-        return {"ok": True, "lemma": item}
-    return {"ok": False, "error": f"lemma {lemma_name} not found in plan for {problem_id}"}
+    problem_id = problem_id.strip()
+    lemma_name = lemma_name.strip()
+    agent_id = agent_id.strip()
+    if not problem_id or not lemma_name or not agent_id:
+        return {"ok": False, "error": "problem_id, lemma_name, and agent_id must be non-empty"}
+    if int(lease_seconds) <= 0:
+        return {"ok": False, "error": "lease_seconds must be positive"}
+
+    with _plan_lock(problem_id, team_dir):
+        plan = _load_plan_unlocked(problem_id, team_dir)
+        if plan is None:
+            return {"ok": False, "error": f"no team plan for {problem_id}"}
+        now = int(time.time())
+        for item in plan["lemmas"]:
+            if item["name"] != lemma_name:
+                continue
+            if item["status"] == "proved":
+                return {"ok": False, "error": f"lemma {lemma_name} already proved by @{item['proved_by']}"}
+            if item["status"] == "claimed" and item["claimed_by"] != agent_id and int(item.get("lease_until") or 0) > now:
+                return {
+                    "ok": False,
+                    "error": f"lemma {lemma_name} currently claimed by {item['claimed_by']} until {item['lease_until']}",
+                }
+            item["status"] = "claimed"
+            item["claimed_by"] = agent_id
+            item["lease_until"] = now + min(int(lease_seconds), 86400)
+            _save_plan_unlocked(plan, team_dir)
+            return {"ok": True, "lemma": item}
+        return {"ok": False, "error": f"lemma {lemma_name} not found in plan for {problem_id}"}
 
 
 def post_result(
@@ -230,48 +733,71 @@ def post_result(
     team_dir: Path = DEFAULT_TEAM_DIR,
 ) -> dict[str, Any]:
     """Post either a verified `lemma` proof or a `dead_end` (failed angle / counterexample)."""
-    plan = load_plan(problem_id, team_dir)
-    if plan is None:
-        return {"ok": False, "error": f"no team plan for {problem_id}"}
-    now = int(time.time())
-
-    if kind == "dead_end":
-        entry = {
-            "lemma": lemma_name or "(whole problem)",
-            "author": author,
-            "note": note.strip(),
-            "at": now,
-        }
-        plan.setdefault("dead_ends", []).append(entry)
-        # Release any active claim by this author on that lemma so another head can try a different route.
-        for item in plan["lemmas"]:
-            if item["name"] == lemma_name and item["status"] == "claimed" and item["claimed_by"] == author:
-                item["status"] = "open"
-                item["claimed_by"] = None
-                item["lease_until"] = 0
-        save_plan(plan, team_dir)
-        return {"ok": True, "recorded": "dead_end", "entry": entry}
-
-    if kind != "lemma":
+    problem_id = problem_id.strip()
+    author = author.strip()
+    lemma_name = lemma_name.strip()
+    if not problem_id or not author:
+        return {"ok": False, "error": "problem_id and author must be non-empty"}
+    if kind not in ("dead_end", "lemma"):
         return {"ok": False, "error": "kind must be 'lemma' or 'dead_end'"}
 
-    lint_errors = lint_lean_snippet(lean_code)
-    if lint_errors:
-        return {"ok": False, "error": "Lean snippet failed LTS safety lint", "lint_errors": lint_errors}
+    if kind == "dead_end" and not note.strip():
+        return {"ok": False, "error": "note is required for kind='dead_end'"}
 
-    for item in plan["lemmas"]:
-        if item["name"] == lemma_name:
-            item["status"] = "proved"
-            item["proved_by"] = author
-            item["proved_at"] = now
-            item["lean_code"] = lean_code.strip()
-            item["claimed_by"] = None
-            item["lease_until"] = 0
-            if note.strip():
-                item["detail"] = note.strip()
-            save_plan(plan, team_dir)
-            return {"ok": True, "recorded": "lemma", "lemma": item}
-    return {"ok": False, "error": f"lemma {lemma_name} not found in plan for {problem_id}"}
+    if kind == "lemma":
+        if not lemma_name:
+            return {"ok": False, "error": "lemma_name is required for kind='lemma'"}
+        lint_errors = lint_lean_snippet(lean_code)
+        if lint_errors:
+            return {"ok": False, "error": "Lean snippet failed LTS safety lint", "lint_errors": lint_errors}
+
+    with _plan_lock(problem_id, team_dir):
+        plan = _load_plan_unlocked(problem_id, team_dir)
+        if plan is None:
+            return {"ok": False, "error": f"no team plan for {problem_id}"}
+        now = int(time.time())
+
+        if kind == "dead_end":
+            entry = {
+                "lemma": lemma_name or "(whole problem)",
+                "author": author,
+                "note": note.strip(),
+                "at": now,
+            }
+            plan.setdefault("dead_ends", []).append(entry)
+            # Release any active claim by this author on that lemma so another head can try a different route.
+            for item in plan["lemmas"]:
+                if item["name"] == lemma_name and item["status"] == "claimed" and item["claimed_by"] == author:
+                    item["status"] = "open"
+                    item["claimed_by"] = None
+                    item["lease_until"] = 0
+            _save_plan_unlocked(plan, team_dir)
+            return {"ok": True, "recorded": "dead_end", "entry": entry}
+
+        for item in plan["lemmas"]:
+            if item["name"] == lemma_name:
+                if item["status"] == "proved":
+                    return {"ok": False, "error": f"lemma {lemma_name} already proved by @{item['proved_by']}"}
+                if (
+                    item["status"] == "claimed"
+                    and item["claimed_by"] != author
+                    and int(item.get("lease_until") or 0) > now
+                ):
+                    return {
+                        "ok": False,
+                        "error": f"lemma {lemma_name} currently claimed by {item['claimed_by']} until {item['lease_until']}",
+                    }
+                item["status"] = "proved"
+                item["proved_by"] = author
+                item["proved_at"] = now
+                item["lean_code"] = lean_code.strip()
+                item["claimed_by"] = None
+                item["lease_until"] = 0
+                if note.strip():
+                    item["detail"] = note.strip()
+                _save_plan_unlocked(plan, team_dir)
+                return {"ok": True, "recorded": "lemma", "lemma": item}
+        return {"ok": False, "error": f"lemma {lemma_name} not found in plan for {problem_id}"}
 
 
 def export_lts_board(problem_id: str, team_dir: Path = DEFAULT_TEAM_DIR) -> dict[str, Any]:
