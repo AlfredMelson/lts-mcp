@@ -33,11 +33,14 @@ TOOLS: list[dict[str, Any]] = [
     },
     {
         "name": "lts_sync",
-        "description": "Incrementally sync public problem metadata and review flags (flagged/known/confirmed) into local SQLite without cloning Git.",
+        "description": "Incrementally sync public problem metadata and ETag-cached review flags (flagged/known/confirmed) into local SQLite without cloning Git.",
         "inputSchema": {
             "type": "object",
             "properties": {
                 "max_pages": {"type": "integer", "default": 10, "description": "Pages of 200 problems to fetch (default 10 = 2000)."},
+                "kind": {"type": "string", "enum": ["open", "known", "unformalized", "all"], "default": "open"},
+                "offset": {"type": "integer", "default": 0, "description": "Starting offset into /api/problems (higher offsets tend to be lower difficulty)."},
+                "workers": {"type": "integer", "default": 4, "description": "Concurrent page fetchers (1-6, default 4)."},
                 "include_reviews": {"type": "boolean", "default": True},
             },
         },
@@ -62,13 +65,14 @@ TOOLS: list[dict[str, Any]] = [
     },
     {
         "name": "lts_problem_state",
-        "description": "Get ground-truth state of a specific problem ID (local index + live site lookup + active team plan if any). Call before proving!",
+        "description": "Get ground-truth state of a specific problem ID (local index + live site lookup + active team plan). Set include_skeleton=true when ready to prove to fetch Lean skeletons without cloning Git.",
         "inputSchema": {
             "type": "object",
             "required": ["problem_id"],
             "properties": {
                 "problem_id": {"type": "string"},
                 "live": {"type": "boolean", "default": True},
+                "include_skeleton": {"type": "boolean", "default": False},
             },
         },
     },
@@ -220,12 +224,17 @@ def handle_tool(
         return out
 
     if name == "lts_sync":
+        kind_raw = args.get("kind")
+        kind = kind_raw if isinstance(kind_raw, str) and kind_raw else "open"
         return sync_corpus(
             db_path=db_path,
             site=site,
             repo=repo,
             max_pages=_opt_int(args, "max_pages", 10),
             include_reviews=_opt_bool(args, "include_reviews", True),
+            kind=kind,
+            offset=_opt_int(args, "offset", 0),
+            workers=_opt_int(args, "workers", 4),
         )
 
     if name == "lts_find_problems":
@@ -282,6 +291,8 @@ def handle_tool(
 
         team = load_plan(pid, team_dir)
         state = live_item or local
+        # Note: GET /api/problems/<id> omits `pending` (present on the listing endpoint / local index).
+        local_pending = bool(local and local.get("pending"))
         local_blocked = bool(local and ((local.get("flagged") and not local.get("confirmed")) or local.get("known")))
         live_blocked = bool(live_item and ((live_item.get("flagged") and not live_item.get("confirmed")) or live_item.get("known")))
         state_blocked = bool(
@@ -289,6 +300,7 @@ def handle_tool(
             or state.get("solved")
             or state.get("solution") is not None
             or state.get("pending")
+            or local_pending
             or state.get("claimed")
             or state.get("claim") is not None
             or int(state.get("liveAgents") or state.get("live_agents") or 0) > 0
@@ -296,10 +308,20 @@ def handle_tool(
             or state.get("refuted")
         )
         recommend_work = (live_status not in ("not_found", "gone")) and not state_blocked and not local_blocked and not live_blocked
+        include_skeleton = _opt_bool(args, "include_skeleton", False)
+        live_view = live_item
+        if isinstance(live_item, dict) and not include_skeleton:
+            live_view = {
+                k: v for k, v in live_item.items()
+                if k not in ("skeleton", "disproofSkeleton", "reductionSkeleton", "steps")
+            }
+            live_view["has_skeleton"] = bool(live_item.get("skeleton"))
+            if isinstance(live_item.get("steps"), list):
+                live_view["steps_count"] = len(live_item["steps"])
         out = {
             "problem_id": pid,
             "local": local,
-            "live": live_item,
+            "live": live_view,
             "live_status": live_status,
             "has_team_plan": team is not None,
             "team_summary": (
@@ -449,7 +471,7 @@ def dispatch_rpc(
             return {
                 "jsonrpc": "2.0",
                 "id": req_id,
-                "result": {"content": [{"type": "text", "text": json.dumps(res, indent=2, ensure_ascii=False)}]},
+                "result": {"content": [{"type": "text", "text": json.dumps(res, ensure_ascii=False, separators=(",", ":"))}]},
             }
         except Exception as e:
             return {

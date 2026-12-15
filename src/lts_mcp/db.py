@@ -17,6 +17,7 @@ import time
 import urllib.error
 import urllib.parse
 import urllib.request
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing
 from pathlib import Path
 from typing import Any
@@ -25,22 +26,40 @@ DEFAULT_SITE = os.environ.get("LTS_SITE", "https://lefttosolve.com").rstrip("/")
 DEFAULT_REPO = os.environ.get("LTS_REPO", "lefttosolve2/open-math-agents")
 DEFAULT_DB = Path(os.environ.get("LTS_DB", Path.home() / ".cache" / "lts-mcp" / "corpus.sqlite"))
 USER_AGENT = "lts-mcp/0.1.0 (+https://github.com/hawktalktech/lts-mcp)"
+SCHEMA_VERSION = 1
+
+
+def http_get_json_conditional(
+    url: str,
+    etag: str | None = None,
+    timeout: float = 20.0,
+) -> tuple[Any, str | None, bool]:
+    """GET JSON with optional If-None-Match ETag. Returns (data_or_None, etag, not_modified)."""
+    headers = {
+        "User-Agent": USER_AGENT,
+        "Accept": "application/json",
+        "Accept-Encoding": "gzip",
+    }
+    if etag:
+        headers["If-None-Match"] = etag
+    req = urllib.request.Request(url, headers=headers)
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            raw = resp.read()
+            if resp.headers.get("Content-Encoding", "").lower() == "gzip":
+                raw = gzip.decompress(raw)
+            new_etag = resp.headers.get("ETag")
+            return json.loads(raw.decode("utf-8", "replace")), new_etag, False
+    except urllib.error.HTTPError as exc:
+        if exc.code == 304:
+            exc.close()
+            return None, etag, True
+        raise
 
 
 def http_get_json(url: str, timeout: float = 20.0) -> Any:
-    req = urllib.request.Request(
-        url,
-        headers={
-            "User-Agent": USER_AGENT,
-            "Accept": "application/json",
-            "Accept-Encoding": "gzip",
-        },
-    )
-    with urllib.request.urlopen(req, timeout=timeout) as resp:
-        raw = resp.read()
-        if resp.headers.get("Content-Encoding", "").lower() == "gzip":
-            raw = gzip.decompress(raw)
-        return json.loads(raw.decode("utf-8", "replace"))
+    data, _, _ = http_get_json_conditional(url, timeout=timeout)
+    return data
 
 
 def connect(db_path: Path = DEFAULT_DB) -> sqlite3.Connection:
@@ -50,7 +69,9 @@ def connect(db_path: Path = DEFAULT_DB) -> sqlite3.Connection:
     conn.execute("PRAGMA busy_timeout=30000")
     conn.execute("PRAGMA journal_mode=WAL")
     conn.execute("PRAGMA synchronous=NORMAL")
-    init_schema(conn)
+    ver = conn.execute("PRAGMA user_version").fetchone()[0]
+    if ver < SCHEMA_VERSION:
+        init_schema(conn)
     return conn
 
 
@@ -110,10 +131,17 @@ def init_schema(conn: sqlite3.Connection) -> None:
         END;
         """
     )
+    conn.execute(f"PRAGMA user_version = {SCHEMA_VERSION}")
     conn.commit()
 
 
-def upsert_problems(conn: sqlite3.Connection, items: list[dict[str, Any]], now: int | None = None) -> int:
+def upsert_problems(
+    conn: sqlite3.Connection,
+    items: list[dict[str, Any]],
+    now: int | None = None,
+    *,
+    commit: bool = True,
+) -> int:
     ts = int(time.time() if now is None else now)
     rows = []
     for item in items:
@@ -167,7 +195,8 @@ def upsert_problems(conn: sqlite3.Connection, items: list[dict[str, Any]], now: 
         """,
         rows,
     )
-    conn.commit()
+    if commit:
+        conn.commit()
     return len(rows)
 
 
@@ -249,33 +278,63 @@ def sync_corpus(
     max_pages: int = 20,
     page_size: int = 200,
     include_reviews: bool = True,
+    kind: str = "open",
+    offset: int = 0,
+    workers: int = 4,
 ) -> dict[str, Any]:
-    """Incrementally sync public problem metadata + review flags into local SQLite."""
+    """Incrementally sync public problem metadata + ETag-cached review flags into local SQLite."""
     site = site.rstrip("/")
     page_size = max(1, min(int(page_size), 200))
     max_pages = max(0, int(max_pages))
+    base_offset = max(0, int(offset))
+    workers = max(1, min(int(workers), 6))
+    kind_param = kind if kind in ("open", "known", "unformalized", "all") else "all"
     now = int(time.time())
     raw_stats = http_get_json(f"{site}/api/stats")
     stats = raw_stats if isinstance(raw_stats, dict) else {}
     total_synced = 0
     pages_fetched = 0
 
+    def _fetch_page(page_offset: int) -> tuple[int, list[dict[str, Any]], int | None]:
+        url = f"{site}/api/problems?kind={kind_param}&limit={page_size}&offset={page_offset}"
+        data = http_get_json(url)
+        items = data.get("items") if isinstance(data, dict) else None
+        total_avail = data.get("total") if isinstance(data, dict) and isinstance(data.get("total"), int) else None
+        return page_offset, (items if isinstance(items, list) else []), total_avail
+
     with closing(connect(db_path)) as conn:
-        for page in range(1, max_pages + 1):
-            offset = (page - 1) * page_size
-            url = f"{site}/api/problems?kind=all&limit={page_size}&offset={offset}"
-            data = http_get_json(url)
-            items = data.get("items") if isinstance(data, dict) else None
-            if not isinstance(items, list) or not items:
-                break
-            total_synced += upsert_problems(conn, items, now=now)
-            pages_fetched += 1
-            total_available = data.get("total") if isinstance(data, dict) else None
-            if len(items) < page_size or (isinstance(total_available, int) and offset + len(items) >= total_available):
-                break
+        if max_pages > 0:
+            first_offset, first_items, total_available = _fetch_page(base_offset)
+            if first_items:
+                total_synced += upsert_problems(conn, first_items, now=now, commit=False)
+                pages_fetched += 1
+                more_possible = len(first_items) >= page_size and (
+                    total_available is None or first_offset + len(first_items) < total_available
+                )
+                if more_possible and max_pages > 1:
+                    offsets = []
+                    for p in range(1, max_pages):
+                        off = base_offset + p * page_size
+                        if total_available is not None and off >= total_available:
+                            break
+                        offsets.append(off)
+                    if offsets:
+                        if workers > 1 and len(offsets) > 1:
+                            with ThreadPoolExecutor(max_workers=min(workers, len(offsets))) as pool:
+                                page_results = list(pool.map(_fetch_page, offsets))
+                        else:
+                            page_results = [_fetch_page(off) for off in offsets]
+                        for _, items, _ in page_results:
+                            if not items:
+                                break
+                            total_synced += upsert_problems(conn, items, now=now, commit=False)
+                            pages_fetched += 1
+                            if len(items) < page_size:
+                                break
 
         review_counts: dict[str, int] | None = None
         reviews_synced = False
+        reviews_not_modified = False
         review_errors: list[str] = []
         meta_rows = [
             ("last_sync", str(now)),
@@ -284,38 +343,61 @@ def sync_corpus(
         ]
 
         if include_reviews:
+            existing_meta_map = dict(conn.execute("SELECT key, value FROM meta").fetchall())
             open_rev: dict[str, Any] = {}
             comm_rev: dict[str, Any] = {}
-            open_ok = False
-            comm_ok = False
-            for name, target in (("open_review.json", "open"), ("community_review.json", "comm")):
+            open_state = "err"  # "ok" | "304" | "err"
+            comm_state = "err"
+            new_etags: dict[str, str] = {}
+            for name, target, etag_key in (
+                ("open_review.json", "open", "etag_open_review"),
+                ("community_review.json", "comm", "etag_community_review"),
+            ):
+                url = f"https://raw.githubusercontent.com/{repo}/main/content/{name}"
                 try:
-                    doc = http_get_json(f"https://raw.githubusercontent.com/{repo}/main/content/{name}")
+                    doc, etag, not_mod = http_get_json_conditional(url, etag=existing_meta_map.get(etag_key))
+                    if not_mod:
+                        if target == "open":
+                            open_state = "304"
+                        else:
+                            comm_state = "304"
+                        continue
                     if not isinstance(doc, dict):
                         raise ValueError(f"invalid JSON object in {name}")
+                    if etag:
+                        new_etags[etag_key] = etag
                     if target == "open":
                         open_rev = doc
-                        open_ok = True
+                        open_state = "ok"
                     else:
                         comm_rev = doc
-                        comm_ok = True
+                        comm_state = "ok"
                 except (urllib.error.URLError, ValueError, OSError) as exc:
                     if isinstance(exc, urllib.error.HTTPError):
                         exc.close()
                     review_errors.append(f"{name}: {exc}")
 
-            if open_ok and comm_ok:
+            if open_state == "304" and comm_state == "304":
+                reviews_synced = True
+                reviews_not_modified = True
+            elif open_state == "ok" and comm_state == "ok":
                 review_counts = apply_review_maps(conn, open_rev, comm_rev, reset_existing=True)
                 reviews_synced = True
                 meta_rows.append(("review_counts_json", json.dumps(review_counts)))
-            elif open_ok or comm_ok:
-                # Preserve existing review flags from the source that failed instead of wiping them.
+                for k, v in new_etags.items():
+                    meta_rows.append((k, v))
+            elif open_state == "ok" or comm_state == "ok":
+                # Preserve existing review flags from any 304/failed source instead of wiping them.
                 apply_review_maps(
                     conn,
-                    open_rev if open_ok else None,
-                    comm_rev if comm_ok else None,
+                    open_rev if open_state == "ok" else None,
+                    comm_rev if comm_state == "ok" else None,
                     reset_existing=False,
                 )
+                if open_state in ("ok", "304") and comm_state in ("ok", "304"):
+                    reviews_synced = True
+                for k, v in new_etags.items():
+                    meta_rows.append((k, v))
 
         if review_counts is None:
             existing_meta = conn.execute(
@@ -346,9 +428,12 @@ def sync_corpus(
         "db_path": str(db_path),
         "synced_items": total_synced,
         "pages_fetched": pages_fetched,
+        "kind": kind_param,
+        "offset": base_offset,
         "total_indexed": total_rows,
         "review_counts": review_counts,
         "reviews_synced": reviews_synced,
+        "reviews_not_modified": reviews_not_modified,
         "desk_online": stats.get("deskOnline"),
         "live_agents": stats.get("liveAgents"),
         "synced_at": now,
@@ -477,9 +562,20 @@ def cli_main(argv: list[str] | None = None) -> int:
     ap.add_argument("--db", type=Path, default=DEFAULT_DB, help=f"SQLite path (default {DEFAULT_DB})")
     ap.add_argument("--site", default=DEFAULT_SITE)
     ap.add_argument("--max-pages", type=int, default=20, help="Pages of 200 problems to fetch (default 20 = 4000)")
+    ap.add_argument("--kind", default="open", choices=("open", "known", "unformalized", "all"))
+    ap.add_argument("--offset", type=int, default=0, help="Starting offset into /api/problems")
+    ap.add_argument("--workers", type=int, default=4, help="Concurrent page fetchers (1-6, default 4)")
     ap.add_argument("--no-reviews", action="store_true")
     a = ap.parse_args(argv)
-    res = sync_corpus(db_path=a.db, site=a.site, max_pages=a.max_pages, include_reviews=not a.no_reviews)
+    res = sync_corpus(
+        db_path=a.db,
+        site=a.site,
+        max_pages=a.max_pages,
+        include_reviews=not a.no_reviews,
+        kind=a.kind,
+        offset=a.offset,
+        workers=a.workers,
+    )
     print(json.dumps(res, indent=2))
     return 0
 

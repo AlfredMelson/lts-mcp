@@ -287,8 +287,13 @@ class LtsMcpTests(unittest.TestCase):
                 return {"known": {"P.3": {"why": "already known"}}}
             raise AssertionError(f"unexpected URL {url}")
 
-        with mock.patch.object(db_mod, "http_get_json", side_effect=fake_get):
-            res1 = sync_corpus(db_path=self.db_path, max_pages=5, page_size=2, include_reviews=True)
+        def fake_cond(url: str, etag: str | None = None, timeout: float = 20.0):
+            return fake_get(url, timeout=timeout), None, False
+
+        with mock.patch.object(db_mod, "http_get_json", side_effect=fake_get), mock.patch.object(
+            db_mod, "http_get_json_conditional", side_effect=fake_cond
+        ):
+            res1 = sync_corpus(db_path=self.db_path, max_pages=5, page_size=2, kind="all", include_reviews=True)
             self.assertEqual(res1["synced_items"], 3)
             self.assertEqual(res1["pages_fetched"], 2)
             self.assertEqual(res1["total_indexed"], 3)
@@ -296,7 +301,7 @@ class LtsMcpTests(unittest.TestCase):
             self.assertEqual(res1["review_counts"], {"flagged": 1, "known": 1, "confirmed": 0})
 
             # Second sync with include_reviews=False MUST NOT clobber review flags or meta counts.
-            res2 = sync_corpus(db_path=self.db_path, max_pages=5, page_size=2, include_reviews=False)
+            res2 = sync_corpus(db_path=self.db_path, max_pages=5, page_size=2, kind="all", include_reviews=False)
             self.assertFalse(res2["reviews_synced"])
             self.assertEqual(res2["review_counts"], {"flagged": 1, "known": 1, "confirmed": 0})
             with closing(connect(self.db_path)) as conn:
@@ -305,7 +310,7 @@ class LtsMcpTests(unittest.TestCase):
 
             # Third sync with include_reviews=True when GitHub returns 429 MUST NOT clobber flags.
             fail_reviews = True
-            res3 = sync_corpus(db_path=self.db_path, max_pages=5, page_size=2, include_reviews=True)
+            res3 = sync_corpus(db_path=self.db_path, max_pages=5, page_size=2, kind="all", include_reviews=True)
             self.assertFalse(res3["reviews_synced"])
             self.assertIn("review_errors", res3)
             self.assertEqual(res3["review_counts"], {"flagged": 1, "known": 1, "confirmed": 0})
@@ -580,6 +585,92 @@ The lemma below is prose, not a subgoal.
         self.assertEqual(len(out_lines), 2)
         self.assertEqual(out_lines[0]["error"]["code"], -32700)
         self.assertEqual(out_lines[1], {"jsonrpc": "2.0", "id": 99, "result": {}})
+
+    def test_sync_etag_304_and_parallel_pages(self):
+        seen_etags: list[tuple[str, str | None]] = []
+
+        def fake_get(url: str, timeout: float = 20.0):
+            if url.endswith("/api/stats"):
+                return {"deskOnline": True, "liveAgents": 42}
+            if "offset=10" in url:
+                return {"total": 20, "items": [{"id": f"P.{i}", "title": f"T{i}", "kind": "open"} for i in range(10, 12)]}
+            if "offset=12" in url:
+                return {"total": 20, "items": [{"id": f"P.{i}", "title": f"T{i}", "kind": "open"} for i in range(12, 14)]}
+            return {"total": 20, "items": []}
+
+        def fake_cond(url: str, etag: str | None = None, timeout: float = 20.0):
+            seen_etags.append((url.rsplit("/", 1)[-1], etag))
+            if etag is not None:
+                return None, etag, True
+            if url.endswith("open_review.json"):
+                return {"flagged": {"P.10": {"reason": "bad"}}, "known": {}, "confirmed": {}}, '"etag-open-1"', False
+            return {"flagged": {}, "known": {}, "confirmed": {}}, '"etag-comm-1"', False
+
+        with mock.patch.object(db_mod, "http_get_json", fake_get), mock.patch.object(
+            db_mod, "http_get_json_conditional", fake_cond
+        ):
+            r1 = db_mod.sync_corpus(db_path=self.db_path, max_pages=2, page_size=2, kind="open", offset=10, workers=2)
+            self.assertEqual(r1["synced_items"], 4)
+            self.assertEqual(r1["pages_fetched"], 2)
+            self.assertEqual(r1["kind"], "open")
+            self.assertEqual(r1["offset"], 10)
+            self.assertTrue(r1["reviews_synced"])
+            self.assertFalse(r1["reviews_not_modified"])
+
+            r2 = db_mod.sync_corpus(db_path=self.db_path, max_pages=1, page_size=2, kind="open", offset=10, workers=1)
+            self.assertTrue(r2["reviews_synced"])
+            self.assertTrue(r2["reviews_not_modified"])
+            self.assertEqual(r2["review_counts"]["flagged"], 1)
+
+        self.assertIn(("open_review.json", '"etag-open-1"'), seen_etags)
+        self.assertIn(("community_review.json", '"etag-comm-1"'), seen_etags)
+
+    def test_problem_state_compact_skeleton_and_local_pending(self):
+        with closing(connect(self.db_path)) as conn:
+            upsert_problems(
+                conn,
+                [{"id": "P.pend", "title": "Pending", "source": "S", "kind": "open", "fields": [], "pending": True}],
+            )
+
+        live_payload = {
+            "id": "P.pend",
+            "title": "Pending",
+            "kind": "open",
+            "solution": None,
+            "liveAgents": 0,
+            "skeleton": "import Foo\ntheorem OMA.solution : True := by sorry\n",
+            "disproofSkeleton": "import Foo\ntheorem OMA.disproof : False := by sorry\n",
+            "reductionSkeleton": "-- reduction\n",
+            "steps": [{"id": "P.pend.R1.H1"}],
+        }
+        with mock.patch.object(server_mod, "http_get_json", return_value=live_payload):
+            r_compact = dispatch_rpc(
+                {"jsonrpc": "2.0", "id": 21, "method": "tools/call", "params": {"name": "lts_problem_state", "arguments": {"problem_id": "P.pend"}}},
+                self.db_path,
+                self.team_dir,
+            )
+            raw_text = r_compact["result"]["content"][0]["text"]
+            self.assertNotIn("\n  ", raw_text)  # compact JSON separators
+            p_compact = json.loads(raw_text)
+            self.assertFalse(p_compact["safe_to_attempt"])  # local pending=True respected even though live omits pending
+            self.assertNotIn("skeleton", p_compact["live"])
+            self.assertTrue(p_compact["live"]["has_skeleton"])
+            self.assertEqual(p_compact["live"]["steps_count"], 1)
+
+            r_full = dispatch_rpc(
+                {"jsonrpc": "2.0", "id": 22, "method": "tools/call", "params": {"name": "lts_problem_state", "arguments": {"problem_id": "P.pend", "include_skeleton": True}}},
+                self.db_path,
+                self.team_dir,
+            )
+            p_full = json.loads(r_full["result"]["content"][0]["text"])
+            self.assertIn("OMA.solution", p_full["live"]["skeleton"])
+
+    def test_schema_user_version_skips_redundant_ddl(self):
+        with closing(connect(self.db_path)) as conn:
+            self.assertEqual(conn.execute("PRAGMA user_version").fetchone()[0], db_mod.SCHEMA_VERSION)
+        with mock.patch.object(db_mod, "init_schema", side_effect=AssertionError("should not re-run DDL")):
+            with closing(connect(self.db_path)) as conn:
+                self.assertEqual(conn.execute("SELECT COUNT(*) FROM problems").fetchone()[0], 0)
 
 
 if __name__ == "__main__":
