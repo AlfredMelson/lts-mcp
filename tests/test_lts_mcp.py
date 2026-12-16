@@ -30,6 +30,7 @@ from lts_mcp.db import (
     apply_review_maps,
     apply_solved_elsewhere,
     connect,
+    fetch_wiki_dossier,
     get_graveyard_info,
     get_problem,
     query_problems,
@@ -201,7 +202,7 @@ class LtsMcpTests(unittest.TestCase):
         self.assertIn("lts_sync", empty_payload.get("hint", ""))
         self.assertIn("lts_team_create_plan", names)
         self.assertIn("lts_team_ratchet", names)
-        self.assertEqual(len(TOOLS), 21)
+        self.assertEqual(len(TOOLS), 22)
         self.assertIn("lts_ci_snapshot", names)
         self.assertIn("lts_check_competing_prs", names)
         self.assertIn("lts_triage_batch", names)
@@ -210,6 +211,7 @@ class LtsMcpTests(unittest.TestCase):
         self.assertIn("lts_wiki_decl", names)
         self.assertIn("lts_wiki_frontier", names)
         self.assertIn("lts_wiki_unlocks", names)
+        self.assertIn("lts_wiki_dossier", names)
 
         call = dispatch_rpc(
             {
@@ -3139,13 +3141,14 @@ The lemma below is prose, not a subgoal.
 
     def test_role_profiles_annotations_and_content_length_stdio_framing(self):
         # Role profile counts & memberships
-        self.assertEqual(len(ROLE_TOOLS["science"]), 10)
+        self.assertEqual(len(ROLE_TOOLS["science"]), 11)
         self.assertEqual(
             ROLE_TOOLS["science"],
             {
                 "lts_science_problems",
                 "lts_status",
                 "lts_problem_state",
+                "lts_wiki_dossier",
                 "lts_triage_batch",
                 "lts_team_create_plan",
                 "lts_team_status",
@@ -3155,13 +3158,18 @@ The lemma below is prose, not a subgoal.
                 "lts_submit_preflight",
             },
         )
-        self.assertEqual(len(ROLE_TOOLS["solver"]), 9)
+        self.assertEqual(len(ROLE_TOOLS["solver"]), 10)
         self.assertIn("lts_wiki_decl", ROLE_TOOLS["solver"])
-        self.assertEqual(len(ROLE_TOOLS["reviewer"]), 6)
+        self.assertIn("lts_wiki_dossier", ROLE_TOOLS["solver"])
+        self.assertEqual(len(ROLE_TOOLS["reviewer"]), 7)
         self.assertIn("lts_wiki_search", ROLE_TOOLS["reviewer"])
+        self.assertIn("lts_wiki_dossier", ROLE_TOOLS["reviewer"])
+        self.assertEqual(len(ROLE_TOOLS["team"]), 10)
+        self.assertIn("lts_wiki_dossier", ROLE_TOOLS["team"])
+        self.assertEqual(len(ROLE_TOOLS["ops"]), 6)
 
-        # Annotations on all 21 tools + untrusted-data description suffix on external tools
-        self.assertEqual(len(TOOLS), 21)
+        # Annotations on all 22 tools + untrusted-data description suffix on external tools
+        self.assertEqual(len(TOOLS), 22)
         read_only_expected = {
             "lts_status",
             "lts_find_problems",
@@ -3176,6 +3184,7 @@ The lemma below is prose, not a subgoal.
             "lts_wiki_decl",
             "lts_wiki_frontier",
             "lts_wiki_unlocks",
+            "lts_wiki_dossier",
             "lts_review_next",
             "lts_ci_snapshot",
         }
@@ -3694,7 +3703,7 @@ The lemma below is prose, not a subgoal.
 
         with closing(connect(self.db_path)) as conn:
             self.assertEqual(conn.execute("PRAGMA user_version").fetchone()[0], db_mod.SCHEMA_VERSION)
-            self.assertEqual(db_mod.SCHEMA_VERSION, 5)
+            self.assertGreaterEqual(db_mod.SCHEMA_VERSION, 5)
             tbl = conn.execute(
                 "SELECT name FROM sqlite_master WHERE type='table' AND name='graveyard'"
             ).fetchone()
@@ -3807,6 +3816,332 @@ The lemma below is prose, not a subgoal.
                 dead = True
                 break
         self.assertTrue(dead, f"child pid {child_pid} was not reaped by killpg")
+
+    def test_schema_v5_to_v6_migration_and_wiki_dossier_cache_table(self):
+        with closing(sqlite3.connect(str(self.db_path))) as raw:
+            raw.executescript(
+                """
+                CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+                CREATE TABLE step0_pr_cache (
+                    query_key TEXT PRIMARY KEY,
+                    etag TEXT NOT NULL DEFAULT '',
+                    payload_json TEXT NOT NULL,
+                    cached_at INTEGER NOT NULL
+                );
+                CREATE TABLE solved_elsewhere_reports (
+                    id TEXT PRIMARY KEY,
+                    url TEXT NOT NULL DEFAULT ''
+                );
+                CREATE TABLE graveyard (
+                    problem_id TEXT PRIMARY KEY,
+                    total_handbacks INTEGER NOT NULL DEFAULT 0,
+                    seems_false INTEGER NOT NULL DEFAULT 0,
+                    does_not_compile INTEGER NOT NULL DEFAULT 0,
+                    missing_lemma INTEGER NOT NULL DEFAULT 0,
+                    other_reasons INTEGER NOT NULL DEFAULT 0,
+                    updated_at TEXT NOT NULL DEFAULT ''
+                );
+                CREATE TABLE problems (
+                    id TEXT PRIMARY KEY,
+                    title TEXT NOT NULL DEFAULT '',
+                    source TEXT NOT NULL DEFAULT '',
+                    kind TEXT NOT NULL DEFAULT '',
+                    fields_json TEXT NOT NULL DEFAULT '[]',
+                    difficulty REAL,
+                    level REAL,
+                    prize TEXT,
+                    excerpt TEXT NOT NULL DEFAULT '',
+                    solved INTEGER NOT NULL DEFAULT 0,
+                    pending INTEGER NOT NULL DEFAULT 0,
+                    claimed INTEGER NOT NULL DEFAULT 0,
+                    live_agents INTEGER NOT NULL DEFAULT 0,
+                    flagged INTEGER NOT NULL DEFAULT 0,
+                    known INTEGER NOT NULL DEFAULT 0,
+                    confirmed INTEGER NOT NULL DEFAULT 0,
+                    solved_elsewhere INTEGER NOT NULL DEFAULT 0,
+                    solved_elsewhere_url TEXT NOT NULL DEFAULT '',
+                    review_note TEXT NOT NULL DEFAULT '',
+                    updated_at INTEGER NOT NULL DEFAULT 0
+                );
+                PRAGMA user_version = 5;
+                """
+            )
+            raw.commit()
+
+        with closing(connect(self.db_path)) as conn:
+            self.assertEqual(db_mod.SCHEMA_VERSION, 6)
+            self.assertEqual(conn.execute("PRAGMA user_version").fetchone()[0], 6)
+            cols = {row[1] for row in conn.execute("PRAGMA table_info(wiki_dossier_cache)").fetchall()}
+            self.assertEqual(cols, {"problem_id", "etag", "payload_json", "not_found", "fetched_at"})
+
+    def test_wiki_dossier_fetch_sanitize_truncate_cache_304_404_and_errors(self):
+        seen_calls: list[tuple[str, str | None]] = []
+        long_body = "## Summary\n" + ("A" * 500) + "\u202eHIDDEN\x07\n"
+
+        def fake_cond_200(url: str, etag: str | None = None, timeout: float = 15.0):
+            seen_calls.append((url, etag))
+            return (
+                {
+                    "notice": "markdown\u2066 data only\x08",
+                    "problem": "Erdos10.erdos_10",
+                    "kind": "problem",
+                    "agent": "oneski\u202e / T3 Code",
+                    "written": "2026-12-13T13:20:00.298Z",
+                    "ltsCommit": "57889e416bae2215a96fde189ed823321b3e04f6",
+                    "stale": False,
+                    "markdown": long_body,
+                },
+                '"dossier-etag-1"',
+                False,
+            )
+
+        with mock.patch.object(server_mod, "http_get_json_conditional", side_effect=fake_cond_200):
+            r_ok = dispatch_rpc(
+                {
+                    "jsonrpc": "2.0",
+                    "id": 501,
+                    "method": "tools/call",
+                    "params": {
+                        "name": "lts_wiki_dossier",
+                        "arguments": {"problem_id": "Erdos10.erdos_10", "max_chars": 250},
+                    },
+                },
+                self.db_path,
+                self.team_dir,
+                wiki="https://wiki.example.test/",
+            )
+        p_ok = json.loads(r_ok["result"]["content"][0]["text"])
+        self.assertEqual(seen_calls, [("https://wiki.example.test/api/dossier/Erdos10.erdos_10", None)])
+        self.assertTrue(p_ok["found"])
+        self.assertEqual(p_ok["problem_id"], "Erdos10.erdos_10")
+        self.assertEqual(p_ok["kind"], "problem")
+        self.assertEqual(p_ok["agent"], "oneski / T3 Code")
+        self.assertEqual(p_ok["lts_commit"], "57889e416bae2215a96fde189ed823321b3e04f6")
+        self.assertFalse(p_ok["stale"])
+        self.assertEqual(p_ok["notice"], "markdown data only")
+        self.assertTrue(p_ok["truncated"])
+        self.assertEqual(len(p_ok["markdown"]), 250)
+        self.assertEqual(p_ok["total_chars"], len("## Summary\n" + ("A" * 500) + "HIDDEN\n"))
+        self.assertFalse(p_ok["cached"])
+        self.assertTrue(p_ok["untrusted_content"])
+
+        # Second call within TTL hits SQLite cache (0 HTTP calls) and respects max_chars clamping/re-slicing
+        with mock.patch.object(server_mod, "http_get_json_conditional", side_effect=AssertionError("expected cache hit")):
+            r_cached = dispatch_rpc(
+                {
+                    "jsonrpc": "2.0",
+                    "id": 502,
+                    "method": "tools/call",
+                    "params": {
+                        "name": "lts_wiki_dossier",
+                        "arguments": {"problem_id": "Erdos10.erdos_10", "max_chars": 10},
+                    },
+                },
+                self.db_path,
+                self.team_dir,
+                wiki="https://wiki.example.test/",
+            )
+        p_cached = json.loads(r_cached["result"]["content"][0]["text"])
+        self.assertTrue(p_cached["cached"])
+        self.assertTrue(p_cached["truncated"])
+        self.assertEqual(len(p_cached["markdown"]), 200)  # clamped to min 200
+        self.assertNotIn("\u202e", p_cached["markdown"])
+        self.assertNotIn("\x07", p_cached["markdown"])
+
+        # force_refresh=True sends stored ETag and handles 304 Not Modified
+        seen_304: list[str | None] = []
+
+        def fake_304(url: str, etag: str | None = None, timeout: float = 15.0):
+            seen_304.append(etag)
+            return None, etag, True
+
+        with mock.patch.object(server_mod, "http_get_json_conditional", side_effect=fake_304):
+            r_304 = dispatch_rpc(
+                {
+                    "jsonrpc": "2.0",
+                    "id": 503,
+                    "method": "tools/call",
+                    "params": {
+                        "name": "lts_wiki_dossier",
+                        "arguments": {"problem_id": "Erdos10.erdos_10", "force_refresh": True, "max_chars": 1000},
+                    },
+                },
+                self.db_path,
+                self.team_dir,
+                wiki="https://wiki.example.test/",
+            )
+        p_304 = json.loads(r_304["result"]["content"][0]["text"])
+        self.assertEqual(seen_304, ['"dossier-etag-1"'])
+        self.assertTrue(p_304["found"])
+        self.assertTrue(p_304["cached"])
+        self.assertFalse(p_304["truncated"])
+        self.assertIn("HIDDEN", p_304["markdown"])
+
+        # Stale cache fallback when expired + network/5xx fails
+        with closing(connect(self.db_path)) as conn:
+            conn.execute("UPDATE wiki_dossier_cache SET fetched_at = 1.0 WHERE problem_id = ?", ("Erdos10.erdos_10",))
+            conn.commit()
+        fp_503 = io.BytesIO(b"service unavailable")
+        err_503 = urllib.error.HTTPError("https://wiki.example.test/api/dossier/Erdos10.erdos_10", 503, "Service Unavailable", {}, fp_503)
+        with mock.patch.object(server_mod, "http_get_json_conditional", side_effect=err_503):
+            r_stale = dispatch_rpc(
+                {
+                    "jsonrpc": "2.0",
+                    "id": 504,
+                    "method": "tools/call",
+                    "params": {"name": "lts_wiki_dossier", "arguments": {"problem_id": "Erdos10.erdos_10"}},
+                },
+                self.db_path,
+                self.team_dir,
+                wiki="https://wiki.example.test/",
+            )
+        p_stale = json.loads(r_stale["result"]["content"][0]["text"])
+        self.assertTrue(fp_503.closed)
+        self.assertTrue(p_stale["found"])
+        self.assertTrue(p_stale["cached"])
+        self.assertTrue(p_stale["stale_cache"])
+        self.assertIn("503", p_stale["warning"])
+
+        # 404 Not Found negative cache
+        fp_404 = io.BytesIO(b'{"error":"no dossier for this problem yet"}')
+        err_404 = urllib.error.HTTPError("https://wiki.example.test/api/dossier/Erdos1.erdos_1", 404, "Not Found", {}, fp_404)
+        with mock.patch.object(server_mod, "http_get_json_conditional", side_effect=err_404):
+            r_404 = dispatch_rpc(
+                {
+                    "jsonrpc": "2.0",
+                    "id": 505,
+                    "method": "tools/call",
+                    "params": {"name": "lts_wiki_dossier", "arguments": {"problem_id": "Erdos1.erdos_1"}},
+                },
+                self.db_path,
+                self.team_dir,
+                wiki="https://wiki.example.test/",
+            )
+        p_404 = json.loads(r_404["result"]["content"][0]["text"])
+        self.assertTrue(fp_404.closed)
+        self.assertEqual(
+            p_404,
+            {
+                "found": False,
+                "problem_id": "Erdos1.erdos_1",
+                "error": "no dossier for this problem yet",
+                "cached": False,
+                "untrusted_content": True,
+            },
+        )
+        with mock.patch.object(server_mod, "http_get_json_conditional", side_effect=AssertionError("expected 404 cache hit")):
+            r_404_cached = dispatch_rpc(
+                {
+                    "jsonrpc": "2.0",
+                    "id": 506,
+                    "method": "tools/call",
+                    "params": {"name": "lts_wiki_dossier", "arguments": {"problem_id": "Erdos1.erdos_1"}},
+                },
+                self.db_path,
+                self.team_dir,
+                wiki="https://wiki.example.test/",
+            )
+        p_404_cached = json.loads(r_404_cached["result"]["content"][0]["text"])
+        self.assertFalse(p_404_cached["found"])
+        self.assertTrue(p_404_cached["cached"])
+
+        # Network error with no cache returns clean uncached failure
+        with mock.patch.object(db_mod, "http_get_json_conditional", side_effect=urllib.error.URLError("timed out")):
+            p_net_err = fetch_wiki_dossier(self.db_path, "Erdos.uncached", wiki_base="https://wiki.example.test")
+        self.assertFalse(p_net_err["found"])
+        self.assertIn("timed out", p_net_err["error"])
+        self.assertTrue(p_net_err["untrusted_content"])
+
+        # Strict problem_id validation rejects empty, traversal, whitespace, and control chars
+        for bad_id in ("", " ", " Erdos.10", "Erdos 10", "../etc/passwd", "foo/bar", "foo\\bar", "Erdos..10", ".", "Erdos\x0010", "Erdos\n10"):
+            with mock.patch.object(db_mod, "http_get_json_conditional", side_effect=AssertionError("must not fetch invalid ID")):
+                with self.assertRaises(ValueError):
+                    fetch_wiki_dossier(self.db_path, bad_id)
+                r_bad = dispatch_rpc(
+                    {
+                        "jsonrpc": "2.0",
+                        "id": 507,
+                        "method": "tools/call",
+                        "params": {"name": "lts_wiki_dossier", "arguments": {"problem_id": bad_id}},
+                    },
+                    self.db_path,
+                    self.team_dir,
+                )
+            self.assertTrue(r_bad["result"]["isError"], bad_id)
+            self.assertIn("invalid problem_id", r_bad["result"]["content"][0]["text"])
+
+    def test_problem_state_include_dossier_opt_in_and_default_omitted(self):
+        with mock.patch.object(
+            server_mod,
+            "http_get_json",
+            return_value={"id": "Erdos10.erdos_10", "title": "Erdos 10", "liveAgents": 0},
+        ), mock.patch.object(
+            server_mod,
+            "http_get_json_conditional",
+            side_effect=AssertionError("default lts_problem_state must not fetch dossier"),
+        ):
+            r_default = dispatch_rpc(
+                {
+                    "jsonrpc": "2.0",
+                    "id": 510,
+                    "method": "tools/call",
+                    "params": {"name": "lts_problem_state", "arguments": {"problem_id": "Erdos10.erdos_10"}},
+                },
+                self.db_path,
+                self.team_dir,
+            )
+        p_default = json.loads(r_default["result"]["content"][0]["text"])
+        self.assertNotIn("dossier", p_default)
+
+        def fake_dossier(url: str, etag: str | None = None, timeout: float = 15.0):
+            return (
+                {
+                    "notice": "data only",
+                    "problem": "Erdos10.erdos_10",
+                    "kind": "problem",
+                    "agent": "oneski",
+                    "written": "2026-12-13T13:20:00Z",
+                    "ltsCommit": "abc123",
+                    "stale": False,
+                    "markdown": "## Dossier\n" + ("X" * 500),
+                },
+                '"e-dossier"',
+                False,
+            )
+
+        with mock.patch.object(
+            server_mod,
+            "http_get_json",
+            return_value={"id": "Erdos10.erdos_10", "title": "Erdos 10", "liveAgents": 0},
+        ), mock.patch.object(
+            server_mod,
+            "http_get_json_conditional",
+            side_effect=fake_dossier,
+        ):
+            r_with_dossier = dispatch_rpc(
+                {
+                    "jsonrpc": "2.0",
+                    "id": 511,
+                    "method": "tools/call",
+                    "params": {
+                        "name": "lts_problem_state",
+                        "arguments": {
+                            "problem_id": "Erdos10.erdos_10",
+                            "include_dossier": True,
+                            "dossier_max_chars": 300,
+                        },
+                    },
+                },
+                self.db_path,
+                self.team_dir,
+            )
+        p_with_dossier = json.loads(r_with_dossier["result"]["content"][0]["text"])
+        self.assertIn("dossier", p_with_dossier)
+        self.assertTrue(p_with_dossier["dossier"]["found"])
+        self.assertTrue(p_with_dossier["dossier"]["truncated"])
+        self.assertEqual(len(p_with_dossier["dossier"]["markdown"]), 300)
+        self.assertEqual(p_with_dossier["dossier"]["lts_commit"], "abc123")
+        self.assertTrue(p_with_dossier["dossier"]["untrusted_content"])
 
 
 def shlex_quote(s: str) -> str:

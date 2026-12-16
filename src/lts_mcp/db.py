@@ -37,10 +37,11 @@ from typing import Any, Callable, Iterator
 from . import __version__
 
 DEFAULT_SITE = os.environ.get("LTS_SITE", "https://lefttosolve.com").rstrip("/")
+DEFAULT_WIKI = os.environ.get("LTS_WIKI", "https://wiki.lefttosolve.com").rstrip("/")
 DEFAULT_REPO = os.environ.get("LTS_REPO", "lefttosolve2/open-math-agents")
 DEFAULT_DB = Path(os.environ.get("LTS_DB", Path.home() / ".cache" / "lts-mcp" / "corpus.sqlite"))
 USER_AGENT = f"lts-mcp/{__version__} (+https://github.com/hawktalktech/lts-mcp)"
-SCHEMA_VERSION = 5
+SCHEMA_VERSION = 6
 
 _ORIG_URLOPEN = urllib.request.urlopen
 _SSL_CONTEXT = ssl.create_default_context()
@@ -412,6 +413,14 @@ def init_schema(conn: sqlite3.Connection) -> None:
             missing_lemma INTEGER NOT NULL DEFAULT 0,
             other_reasons INTEGER NOT NULL DEFAULT 0,
             updated_at TEXT NOT NULL DEFAULT ''
+        );
+
+        CREATE TABLE IF NOT EXISTS wiki_dossier_cache (
+            problem_id TEXT PRIMARY KEY,
+            etag TEXT,
+            payload_json TEXT,
+            not_found INTEGER NOT NULL DEFAULT 0,
+            fetched_at REAL NOT NULL
         );
 
         CREATE TABLE IF NOT EXISTS problems (
@@ -1692,6 +1701,278 @@ def get_solved_elsewhere(conn: sqlite3.Connection, problem_id: str) -> str | Non
     """Return the reported literature URL if problem_id is in solved_elsewhere_reports, else None."""
     row = conn.execute("SELECT url FROM solved_elsewhere_reports WHERE id = ?", (problem_id,)).fetchone()
     return str(row["url"]) if row is not None else None
+
+
+_SAFE_WIKI_PROBLEM_ID_RE = re.compile(r"^[A-Za-z0-9_.'-]+$")
+
+
+def validate_problem_id(problem_id: str) -> str:
+    """Validate problem_id strictly (reject empty, whitespace, control chars, or path traversal)."""
+    if not isinstance(problem_id, str) or not problem_id:
+        raise ValueError("invalid problem_id: must be a non-empty string")
+    if any(ch.isspace() or ord(ch) < 32 or ord(ch) == 127 for ch in problem_id):
+        raise ValueError(f"invalid problem_id: whitespace or control chars not allowed ({problem_id!r})")
+    if "/" in problem_id or "\\" in problem_id or ".." in problem_id or problem_id == ".":
+        raise ValueError(f"invalid problem_id: path traversal not allowed ({problem_id!r})")
+    if len(problem_id) > 256 or not _SAFE_WIKI_PROBLEM_ID_RE.fullmatch(problem_id):
+        raise ValueError(f"invalid problem_id: {problem_id!r}")
+    return problem_id
+
+
+def _format_wiki_dossier_payload(
+    problem_id: str,
+    payload: dict[str, Any],
+    *,
+    not_found: bool,
+    max_chars: int,
+    cached: bool,
+    stale_cache: bool = False,
+    warning: str | None = None,
+) -> dict[str, Any]:
+    if not_found:
+        err_msg = sanitize_untrusted_text(str(payload.get("error") or "no dossier for this problem yet"))
+        out: dict[str, Any] = {
+            "found": False,
+            "problem_id": problem_id,
+            "error": err_msg,
+            "cached": cached,
+            "untrusted_content": True,
+        }
+        if stale_cache:
+            out["stale_cache"] = True
+        if warning is not None:
+            out["warning"] = sanitize_untrusted_text(warning)
+        return out
+
+    raw_markdown = payload.get("markdown")
+    clean_markdown = sanitize_untrusted_text("" if raw_markdown is None else str(raw_markdown))
+    total_chars = len(clean_markdown)
+    truncated = total_chars > max_chars
+    shown_markdown = clean_markdown[:max_chars] if truncated else clean_markdown
+
+    def _opt_clean_str(val: Any) -> str | None:
+        return None if val is None else sanitize_untrusted_text(str(val))
+
+    out = {
+        "found": True,
+        "problem_id": problem_id,
+        "kind": _opt_clean_str(payload.get("kind")),
+        "agent": _opt_clean_str(payload.get("agent")),
+        "written": _opt_clean_str(payload.get("written")),
+        "lts_commit": _opt_clean_str(payload.get("ltsCommit") if "ltsCommit" in payload else payload.get("lts_commit")),
+        "stale": bool(payload.get("stale", False)),
+        "notice": sanitize_untrusted_text(str(payload.get("notice") or "")),
+        "markdown": shown_markdown,
+        "truncated": truncated,
+        "total_chars": total_chars,
+        "cached": cached,
+        "untrusted_content": True,
+    }
+    if stale_cache:
+        out["stale_cache"] = True
+    if warning is not None:
+        out["warning"] = sanitize_untrusted_text(warning)
+    return out
+
+
+def fetch_wiki_dossier(
+    conn_or_db: sqlite3.Connection | Path | str,
+    problem_id: str,
+    *,
+    max_chars: int = 8000,
+    wiki_base: str = DEFAULT_WIKI,
+    force_refresh: bool = False,
+    ttl_seconds: float = 300.0,
+    _http_get_conditional: Callable[..., tuple[Any, str | None, bool]] | None = None,
+) -> dict[str, Any]:
+    """Fetch an agent-written wiki dossier with SQLite TTL + ETag caching and BiDi sanitization."""
+    pid = validate_problem_id(problem_id)
+    if isinstance(max_chars, bool):
+        raise ValueError("max_chars must be an integer")
+    try:
+        clamped_max = max(200, min(int(max_chars), 32000))
+    except (TypeError, ValueError) as exc:
+        raise ValueError("max_chars must be an integer") from exc
+
+    base = (wiki_base or DEFAULT_WIKI).rstrip("/")
+    url = f"{base}/api/dossier/{urllib.parse.quote(pid, safe='')}"
+    fetcher = _http_get_conditional or http_get_json_conditional
+
+    def _run_with_conn(conn: sqlite3.Connection) -> dict[str, Any]:
+        now = time.time()
+        row = conn.execute(
+            "SELECT etag, payload_json, not_found, fetched_at FROM wiki_dossier_cache WHERE problem_id = ?",
+            (pid,),
+        ).fetchone()
+
+        cached_payload: dict[str, Any] | None = None
+        cached_not_found = False
+        cached_etag: str | None = None
+        cached_fetched_at = 0.0
+        if row is not None:
+            cached_not_found = bool(row["not_found"])
+            cached_etag = (str(row["etag"]) or None) if (not cached_not_found and row["etag"]) else None
+            cached_fetched_at = float(row["fetched_at"])
+            try:
+                parsed = json.loads(row["payload_json"]) if row["payload_json"] else None
+                if isinstance(parsed, dict):
+                    cached_payload = parsed
+            except (ValueError, TypeError):
+                cached_payload = None
+
+        if (
+            not force_refresh
+            and cached_payload is not None
+            and (now - cached_fetched_at) < float(ttl_seconds)
+        ):
+            return _format_wiki_dossier_payload(
+                pid,
+                cached_payload,
+                not_found=cached_not_found,
+                max_chars=clamped_max,
+                cached=True,
+            )
+
+        req_etag = None if cached_payload is None else cached_etag
+        try:
+            data, new_etag, not_mod = fetcher(url, etag=req_etag, timeout=15.0)
+        except urllib.error.HTTPError as exc:
+            try:
+                code = exc.code
+                if code == 404:
+                    err_msg = "no dossier for this problem yet"
+                    try:
+                        raw_err = exc.read(65536)
+                        err_obj = json.loads(raw_err.decode("utf-8", "replace"))
+                        if isinstance(err_obj, dict) and err_obj.get("error"):
+                            err_msg = sanitize_untrusted_text(str(err_obj["error"]))
+                    except Exception:
+                        pass
+                    neg_payload = {"error": err_msg}
+                    conn.execute(
+                        """
+                        INSERT INTO wiki_dossier_cache (problem_id, etag, payload_json, not_found, fetched_at)
+                        VALUES (?, NULL, ?, 1, ?)
+                        ON CONFLICT(problem_id) DO UPDATE SET
+                            etag = NULL,
+                            payload_json = excluded.payload_json,
+                            not_found = 1,
+                            fetched_at = excluded.fetched_at
+                        """,
+                        (pid, json.dumps(neg_payload, ensure_ascii=False), now),
+                    )
+                    conn.commit()
+                    return _format_wiki_dossier_payload(
+                        pid,
+                        neg_payload,
+                        not_found=True,
+                        max_chars=clamped_max,
+                        cached=False,
+                    )
+                err_str = str(exc)
+            finally:
+                exc.close()
+
+            if cached_payload is not None:
+                return _format_wiki_dossier_payload(
+                    pid,
+                    cached_payload,
+                    not_found=cached_not_found,
+                    max_chars=clamped_max,
+                    cached=True,
+                    stale_cache=True,
+                    warning=err_str,
+                )
+            return {
+                "found": False,
+                "problem_id": pid,
+                "error": sanitize_untrusted_text(err_str),
+                "untrusted_content": True,
+            }
+        except (urllib.error.URLError, OSError, ValueError) as exc:
+            err_str = str(exc)
+            if cached_payload is not None:
+                return _format_wiki_dossier_payload(
+                    pid,
+                    cached_payload,
+                    not_found=cached_not_found,
+                    max_chars=clamped_max,
+                    cached=True,
+                    stale_cache=True,
+                    warning=err_str,
+                )
+            return {
+                "found": False,
+                "problem_id": pid,
+                "error": sanitize_untrusted_text(err_str),
+                "untrusted_content": True,
+            }
+
+        if not_mod:
+            if cached_payload is not None:
+                conn.execute(
+                    "UPDATE wiki_dossier_cache SET fetched_at = ? WHERE problem_id = ?",
+                    (now, pid),
+                )
+                conn.commit()
+                return _format_wiki_dossier_payload(
+                    pid,
+                    cached_payload,
+                    not_found=cached_not_found,
+                    max_chars=clamped_max,
+                    cached=True,
+                )
+            return {
+                "found": False,
+                "problem_id": pid,
+                "error": "cached payload missing for 304",
+                "untrusted_content": True,
+            }
+
+        if not isinstance(data, dict):
+            err_str = "unexpected wiki dossier response"
+            if cached_payload is not None:
+                return _format_wiki_dossier_payload(
+                    pid,
+                    cached_payload,
+                    not_found=cached_not_found,
+                    max_chars=clamped_max,
+                    cached=True,
+                    stale_cache=True,
+                    warning=err_str,
+                )
+            return {
+                "found": False,
+                "problem_id": pid,
+                "error": err_str,
+                "untrusted_content": True,
+            }
+
+        conn.execute(
+            """
+            INSERT INTO wiki_dossier_cache (problem_id, etag, payload_json, not_found, fetched_at)
+            VALUES (?, ?, ?, 0, ?)
+            ON CONFLICT(problem_id) DO UPDATE SET
+                etag = excluded.etag,
+                payload_json = excluded.payload_json,
+                not_found = 0,
+                fetched_at = excluded.fetched_at
+            """,
+            (pid, new_etag or None, json.dumps(data, ensure_ascii=False), now),
+        )
+        conn.commit()
+        return _format_wiki_dossier_payload(
+            pid,
+            data,
+            not_found=False,
+            max_chars=clamped_max,
+            cached=False,
+        )
+
+    if isinstance(conn_or_db, sqlite3.Connection):
+        return _run_with_conn(conn_or_db)
+    with closing(connect(Path(conn_or_db))) as conn:
+        return _run_with_conn(conn)
 
 
 def row_to_dict(row: sqlite3.Row) -> dict[str, Any]:
