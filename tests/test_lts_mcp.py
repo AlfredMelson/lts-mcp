@@ -2443,7 +2443,7 @@ The lemma below is prose, not a subgoal.
                     "arguments": {
                         "problem_id": "Erdos.101",
                         "strategy": "Decompose",
-                        "lemmas": [{"name": "L1", "signature": "lemma L1 : True"}],
+                        "lemmas": [{"name": "L1", "statement": ": True"}],
                     },
                 },
             },
@@ -2540,7 +2540,9 @@ The lemma below is prose, not a subgoal.
             )
         p_skip = json.loads(r_skip["result"]["content"][0]["text"])
         self.assertIsNone(p_skip["pr_check_ok"])
-        self.assertTrue(p_skip["items"][0]["safe_to_attempt"])
+        self.assertFalse(p_skip["items"][0]["safe_to_attempt"])
+        self.assertFalse(p_skip["items"][0]["claimable"])
+        self.assertIn("step0_unverified_skipped", p_skip["items"][0]["blocked_reasons"])
 
         # HTTP 429 handled cleanly, HTTPError closed, and fails closed (claimable=False)
         fp_429 = io.BytesIO(b"rate limit")
@@ -3869,8 +3871,8 @@ The lemma below is prose, not a subgoal.
             raw.commit()
 
         with closing(connect(self.db_path)) as conn:
-            self.assertEqual(db_mod.SCHEMA_VERSION, 6)
-            self.assertEqual(conn.execute("PRAGMA user_version").fetchone()[0], 6)
+            self.assertGreaterEqual(db_mod.SCHEMA_VERSION, 6)
+            self.assertEqual(conn.execute("PRAGMA user_version").fetchone()[0], db_mod.SCHEMA_VERSION)
             cols = {row[1] for row in conn.execute("PRAGMA table_info(wiki_dossier_cache)").fetchall()}
             self.assertEqual(cols, {"problem_id", "etag", "payload_json", "not_found", "fetched_at"})
 
@@ -4142,6 +4144,1157 @@ The lemma below is prose, not a subgoal.
         self.assertEqual(len(p_with_dossier["dossier"]["markdown"]), 300)
         self.assertEqual(p_with_dossier["dossier"]["lts_commit"], "abc123")
         self.assertTrue(p_with_dossier["dossier"]["untrusted_content"])
+
+    def test_post_result_enforces_planned_header_and_verify_cmd(self):
+        create_or_merge_plan(
+            "P.Post",
+            "header/verify test",
+            lemmas=[{"name": "goal", "statement": "(n : Nat) : n = n"}],
+            team_dir=self.team_dir,
+        )
+        goal_code = "lemma goal (n : Nat) : n = n := rfl"
+
+        # Weakened statement (True instead of planned n = n) is rejected and does not mark proved.
+        weak = post_result(
+            "P.Post", "lemma", "agent-a", lemma_name="goal",
+            lean_code="lemma goal : True := trivial", team_dir=self.team_dir,
+        )
+        self.assertFalse(weak["ok"])
+        self.assertIn("header_mismatch", weak["lint_errors"])
+        self.assertEqual(load_plan("P.Post", self.team_dir)["lemmas"][0]["status"], "open")
+
+        # Wrong declaration name with the right-looking signature is also rejected.
+        wrong_name = post_result(
+            "P.Post", "lemma", "agent-a", lemma_name="goal",
+            lean_code="lemma other (n : Nat) : n = n := rfl", team_dir=self.team_dir,
+        )
+        self.assertFalse(wrong_name["ok"])
+        self.assertIn("header_mismatch", wrong_name["lint_errors"])
+
+        # Matching statement but failing LTS_VERIFY_CMD is rejected.
+        fail_cmd = f"{shlex_quote(sys.executable)} -c \"import sys; sys.stderr.write('nope'); sys.exit(1)\""
+        with mock.patch.dict(os.environ, {"LTS_VERIFY_CMD": fail_cmd}, clear=False):
+            v_fail = post_result(
+                "P.Post", "lemma", "agent-a", lemma_name="goal",
+                lean_code=goal_code, team_dir=self.team_dir,
+            )
+        self.assertFalse(v_fail["ok"])
+        self.assertIn("nope", v_fail["verify_error"])
+        self.assertEqual(load_plan("P.Post", self.team_dir)["lemmas"][0]["status"], "open")
+
+        # Passing verifier + matching header succeeds.
+        pass_cmd = f"{shlex_quote(sys.executable)} -c \"import sys; sys.exit(0)\""
+        with mock.patch.dict(os.environ, {"LTS_VERIFY_CMD": pass_cmd}, clear=False):
+            ok = post_result(
+                "P.Post", "lemma", "agent-a", lemma_name="goal",
+                lean_code=goal_code, team_dir=self.team_dir,
+            )
+        self.assertTrue(ok["ok"])
+        self.assertEqual(ok["recorded"], "lemma")
+        self.assertEqual(load_plan("P.Post", self.team_dir)["lemmas"][0]["status"], "proved")
+
+        # Error responses via MCP are also tagged/sanitized as untrusted data.
+        rpc = dispatch_rpc(
+            {
+                "jsonrpc": "2.0",
+                "id": 600,
+                "method": "tools/call",
+                "params": {
+                    "name": "lts_team_post_result",
+                    "arguments": {
+                        "problem_id": "P.Post",
+                        "kind": "dead_end",
+                        "author": "agent-b",
+                        "note": "tried\u202eoverride",
+                    },
+                },
+            },
+            self.db_path,
+            self.team_dir,
+        )
+        payload = json.loads(rpc["result"]["content"][0]["text"])
+        self.assertTrue(payload["untrusted_content"])
+        self.assertNotIn("\u202e", payload["entry"]["note"])
+
+    def test_empty_planned_statement_rejected_and_ratchet_fails_closed(self):
+        with self.assertRaises(ValueError):
+            create_or_merge_plan(
+                "P.Empty",
+                "empty statement",
+                lemmas=[{"name": "goal", "statement": "   "}],
+                team_dir=self.team_dir,
+            )
+        with self.assertRaises(ValueError):
+            create_or_merge_plan(
+                "P.EmptyText",
+                "empty plan_text statement",
+                plan_text="PLAN: x\n- lemma goal\n",
+                team_dir=self.team_dir,
+            )
+
+        # Legacy/manually edited plan with an empty statement must never promote.
+        create_or_merge_plan(
+            "P.Legacy",
+            "legacy empty header",
+            lemmas=[{"name": "goal", "statement": ": True"}],
+            team_dir=self.team_dir,
+        )
+        plan = load_plan("P.Legacy", self.team_dir)
+        plan["lemmas"][0]["statement"] = ""
+        save_plan(plan, self.team_dir)
+
+        r = record_ratchet(
+            "P.Legacy", "goal", author="agent-a", sorry_count=0,
+            lean_code="lemma something_else : True := trivial", team_dir=self.team_dir,
+        )
+        self.assertTrue(r["ok"])
+        self.assertEqual(r["decision"], "discard")
+        self.assertFalse(r["promoted_to_proved"])
+        self.assertIn("missing_planned_statement", r["lint_errors"])
+        self.assertNotEqual(load_plan("P.Legacy", self.team_dir)["lemmas"][0]["status"], "proved")
+
+        p = post_result(
+            "P.Legacy", "lemma", "agent-a", lemma_name="goal",
+            lean_code="lemma goal : True := trivial", team_dir=self.team_dir,
+        )
+        self.assertFalse(p["ok"])
+        self.assertIn("missing_planned_statement", p["lint_errors"])
+
+    def test_step0_fails_closed_when_live_or_pr_check_skipped(self):
+        with closing(connect(self.db_path)) as conn:
+            upsert_problems(conn, [{"id": "P.Skip", "title": "Skip", "source": "S", "kind": "open", "fields": []}])
+
+        with mock.patch.object(server_mod, "http_get_json", side_effect=AssertionError("must not call network")):
+            r_state = dispatch_rpc(
+                {
+                    "jsonrpc": "2.0",
+                    "id": 601,
+                    "method": "tools/call",
+                    "params": {
+                        "name": "lts_problem_state",
+                        "arguments": {"problem_id": "P.Skip", "live": False},
+                    },
+                },
+                self.db_path,
+                self.team_dir,
+            )
+        p_state = json.loads(r_state["result"]["content"][0]["text"])
+        self.assertFalse(p_state["safe_to_attempt"])
+        self.assertFalse(p_state["claimable"])
+        self.assertIn("step0_unverified_skipped", p_state["blocked_reasons"])
+
+        with mock.patch.object(server_mod, "http_get_json", side_effect=urllib.error.URLError("offline")):
+            r_err = dispatch_rpc(
+                {
+                    "jsonrpc": "2.0",
+                    "id": 602,
+                    "method": "tools/call",
+                    "params": {"name": "lts_problem_state", "arguments": {"problem_id": "P.Skip"}},
+                },
+                self.db_path,
+                self.team_dir,
+            )
+        p_err = json.loads(r_err["result"]["content"][0]["text"])
+        self.assertFalse(p_err["safe_to_attempt"])
+        self.assertIn("step0_unverified_error", p_err["blocked_reasons"])
+
+        with mock.patch.object(server_mod, "http_get_json", side_effect=AssertionError("must not call GitHub")):
+            r_batch = dispatch_rpc(
+                {
+                    "jsonrpc": "2.0",
+                    "id": 603,
+                    "method": "tools/call",
+                    "params": {
+                        "name": "lts_triage_batch",
+                        "arguments": {"problem_ids": ["P.Skip"], "check_prs": False},
+                    },
+                },
+                self.db_path,
+                self.team_dir,
+            )
+        p_batch = json.loads(r_batch["result"]["content"][0]["text"])
+        self.assertIsNone(p_batch["pr_check_ok"])
+        item = p_batch["items"][0]
+        self.assertFalse(item["safe_to_attempt"])
+        self.assertFalse(item["claimable"])
+        self.assertEqual(item["blocked_reasons"], ["step0_unverified_skipped"])
+
+    def test_bound_ratchet_unverified_provenance_and_verifier_hook(self):
+        create_or_merge_plan(
+            "P.Bound",
+            "bound provenance",
+            lemmas=[{"name": "bound", "statement": ": True"}],
+            team_dir=self.team_dir,
+        )
+        # No verifier configured: recorded as reported/unverified provenance, never "certified".
+        r_unverified = record_ratchet(
+            "P.Bound", "bound", author="agent-a", mode="lower_bound",
+            bound_value="3/4", witness="totally-fake", team_dir=self.team_dir,
+        )
+        self.assertTrue(r_unverified["ok"])
+        self.assertEqual(r_unverified["decision"], "keep")
+        self.assertFalse(r_unverified["witness_verified"])
+        self.assertEqual(r_unverified["certification_status"], "reported_unverified")
+        self.assertFalse(r_unverified["best_ratchet"]["witness_verified"])
+        self.assertEqual(r_unverified["best_ratchet"]["certification_status"], "reported_unverified")
+        self.assertEqual(r_unverified["best_ratchet"]["witness"], "totally-fake")
+
+        fail_cmd = f"{shlex_quote(sys.executable)} -c \"import sys; sys.stderr.write('bad witness'); sys.exit(1)\""
+        with mock.patch.dict(os.environ, {"LTS_BOUND_VERIFY_CMD": fail_cmd}, clear=False):
+            r_fail = record_ratchet(
+                "P.Bound", "bound", author="agent-b", mode="lower_bound",
+                bound_value="7/8", witness="fake-improvement", team_dir=self.team_dir,
+            )
+        self.assertTrue(r_fail["ok"])
+        self.assertEqual(r_fail["decision"], "discard")
+        self.assertFalse(r_fail["witness_verified"])
+        self.assertIn("bad witness", r_fail["verify_error"])
+        self.assertEqual(r_fail["best_ratchet"]["bound_value"], "3/4")
+
+        ok_script = (
+            "import json, sys; "
+            "p = json.load(open(sys.argv[1], encoding='utf-8')); "
+            "assert p['problem_id'] == 'P.Bound' and p['mode'] == 'lower_bound'; "
+            "assert p['bound_value'] == '9/10' and p['witness'] == 'sha256:good'"
+        )
+        ok_cmd = f"{shlex_quote(sys.executable)} -c {shlex_quote(ok_script)}"
+        with mock.patch.dict(os.environ, {"LTS_BOUND_VERIFY_CMD": ok_cmd}, clear=False):
+            r_pass = record_ratchet(
+                "P.Bound", "bound", author="agent-c", mode="lower_bound",
+                bound_value="9/10", witness="sha256:good", team_dir=self.team_dir,
+            )
+        self.assertEqual(r_pass["decision"], "keep")
+        self.assertTrue(r_pass["witness_verified"])
+        self.assertEqual(r_pass["certification_status"], "witness_verified")
+        self.assertEqual(r_pass["best_ratchet"]["bound_value"], "9/10")
+        self.assertTrue(r_pass["best_ratchet"]["witness_verified"])
+        self.assertEqual(r_pass["best_ratchet"]["certification_status"], "witness_verified")
+
+        tools_by_name = {t["name"]: t for t in TOOLS}
+        desc = tools_by_name["lts_team_ratchet"]["description"]
+        self.assertIn("reported rational bound", desc)
+        self.assertNotIn("certified rational bound", desc)
+
+    def test_status_and_echo_tools_are_tagged_and_sanitized_as_untrusted(self):
+        def fake_get(url: str, timeout: float = 10.0):
+            if url.endswith("/api/stats"):
+                return {"deskOnline": True, "liveAgents": 4, "top": [{"id": "Top\u202e1"}]}
+            if url.endswith("/api/ledger"):
+                return {"count": 2, "latest_merge": "2026\u202e-01-01", "note": "evil\u202egnp.exe"}
+            raise AssertionError(f"unexpected URL {url}")
+
+        with (
+            mock.patch.object(server_mod, "http_get_json", side_effect=fake_get),
+            mock.patch.object(
+                server_mod,
+                "check_for_update",
+                return_value={"current": __version__, "latest": __version__, "update_available": False},
+            ),
+        ):
+            r_status = dispatch_rpc(
+                {
+                    "jsonrpc": "2.0",
+                    "id": 610,
+                    "method": "tools/call",
+                    "params": {"name": "lts_status", "arguments": {"live": True}},
+                },
+                self.db_path,
+                self.team_dir,
+            )
+        p_status = json.loads(r_status["result"]["content"][0]["text"])
+        self.assertTrue(p_status["untrusted_content"])
+        self.assertNotIn("\u202e", json.dumps(p_status, ensure_ascii=False))
+        self.assertEqual(p_status["live_ledger"]["count"], 2)
+
+        for tool_name in (
+            "lts_status",
+            "lts_sync",
+            "lts_refresh_live",
+            "lts_team_create_plan",
+            "lts_team_claim_lemma",
+            "lts_team_post_result",
+            "lts_team_ratchet",
+        ):
+            self.assertIn(tool_name, server_mod._UNTRUSTED_OUTPUT_TOOLS)
+            tool = next(t for t in TOOLS if t["name"] == tool_name)
+            self.assertIn("untrusted data", tool["description"])
+
+        r_plan = dispatch_rpc(
+            {
+                "jsonrpc": "2.0",
+                "id": 611,
+                "method": "tools/call",
+                "params": {
+                    "name": "lts_team_create_plan",
+                    "arguments": {
+                        "problem_id": "P.Bidi",
+                        "strategy": "try\u202eoverride",
+                        "lemmas": [{"name": "l1", "statement": ": True"}],
+                    },
+                },
+            },
+            self.db_path,
+            self.team_dir,
+        )
+        p_plan = json.loads(r_plan["result"]["content"][0]["text"])
+        self.assertTrue(p_plan["untrusted_content"])
+        self.assertNotIn("\u202e", json.dumps(p_plan, ensure_ascii=False))
+
+    def test_schema_v6_to_v7_migration_and_live_endpoint_cache_table(self):
+        with closing(sqlite3.connect(str(self.db_path))) as raw:
+            raw.executescript(
+                """
+                CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+                CREATE TABLE step0_pr_cache (
+                    query_key TEXT PRIMARY KEY,
+                    etag TEXT NOT NULL DEFAULT '',
+                    payload_json TEXT NOT NULL,
+                    cached_at INTEGER NOT NULL
+                );
+                CREATE TABLE solved_elsewhere_reports (
+                    id TEXT PRIMARY KEY,
+                    url TEXT NOT NULL DEFAULT ''
+                );
+                CREATE TABLE graveyard (
+                    problem_id TEXT PRIMARY KEY,
+                    total_handbacks INTEGER NOT NULL DEFAULT 0,
+                    seems_false INTEGER NOT NULL DEFAULT 0,
+                    does_not_compile INTEGER NOT NULL DEFAULT 0,
+                    missing_lemma INTEGER NOT NULL DEFAULT 0,
+                    other_reasons INTEGER NOT NULL DEFAULT 0,
+                    updated_at TEXT NOT NULL DEFAULT ''
+                );
+                CREATE TABLE wiki_dossier_cache (
+                    problem_id TEXT PRIMARY KEY,
+                    etag TEXT,
+                    payload_json TEXT,
+                    not_found INTEGER NOT NULL DEFAULT 0,
+                    fetched_at REAL NOT NULL
+                );
+                CREATE TABLE problems (
+                    id TEXT PRIMARY KEY,
+                    title TEXT NOT NULL DEFAULT '',
+                    source TEXT NOT NULL DEFAULT '',
+                    kind TEXT NOT NULL DEFAULT '',
+                    fields_json TEXT NOT NULL DEFAULT '[]',
+                    difficulty REAL,
+                    level REAL,
+                    prize TEXT,
+                    excerpt TEXT NOT NULL DEFAULT '',
+                    solved INTEGER NOT NULL DEFAULT 0,
+                    pending INTEGER NOT NULL DEFAULT 0,
+                    claimed INTEGER NOT NULL DEFAULT 0,
+                    live_agents INTEGER NOT NULL DEFAULT 0,
+                    flagged INTEGER NOT NULL DEFAULT 0,
+                    known INTEGER NOT NULL DEFAULT 0,
+                    confirmed INTEGER NOT NULL DEFAULT 0,
+                    solved_elsewhere INTEGER NOT NULL DEFAULT 0,
+                    solved_elsewhere_url TEXT NOT NULL DEFAULT '',
+                    review_note TEXT NOT NULL DEFAULT '',
+                    updated_at INTEGER NOT NULL DEFAULT 0
+                );
+                PRAGMA user_version = 6;
+                """
+            )
+            raw.commit()
+
+        with closing(connect(self.db_path)) as conn:
+            self.assertEqual(db_mod.SCHEMA_VERSION, 7)
+            self.assertEqual(conn.execute("PRAGMA user_version").fetchone()[0], 7)
+            cols = {row[1] for row in conn.execute("PRAGMA table_info(live_endpoint_cache)").fetchall()}
+            self.assertEqual(cols, {"cache_key", "etag", "payload_json", "fetched_at"})
+
+    def test_cached_live_get_json_ttl_304_stale_and_stats_slimming(self):
+        # 1. Direct unit test of cached_live_get_json: fresh -> TTL hit -> 304 -> stale fallback -> error
+        with closing(connect(self.db_path)) as conn:
+            # Error without cache -> status='error', HTTPError closed
+            err_fp0 = io.BytesIO(b"down")
+            err_503_0 = urllib.error.HTTPError("https://lefttosolve.com/api/x", 503, "Down", {}, err_fp0)
+            with mock.patch.object(db_mod, "http_get_json_conditional", side_effect=err_503_0):
+                r_err0 = db_mod.cached_live_get_json(conn, "k1", "https://lefttosolve.com/api/x")
+            self.assertEqual(r_err0["status"], "error")
+            self.assertIsNone(r_err0["data"])
+            self.assertFalse(r_err0["stale"])
+            self.assertTrue(err_fp0.closed)
+
+            # 200 fresh
+            with mock.patch.object(
+                db_mod,
+                "http_get_json_conditional",
+                return_value=({"v": 1, "big": [1, 2, 3]}, '"e1"', False),
+            ):
+                r_fresh = db_mod.cached_live_get_json(
+                    conn,
+                    "k1",
+                    "https://lefttosolve.com/api/x",
+                    ttl_seconds=60.0,
+                    transform=lambda d: {"v": d["v"]},
+                )
+            self.assertEqual(r_fresh["status"], "fresh")
+            self.assertFalse(r_fresh["cached"])
+            self.assertFalse(r_fresh["stale"])
+            self.assertEqual(r_fresh["etag"], '"e1"')
+            self.assertEqual(r_fresh["data"], {"v": 1})
+
+            # TTL hit -> zero HTTP calls
+            with mock.patch.object(
+                db_mod,
+                "http_get_json_conditional",
+                side_effect=AssertionError("expected TTL cache hit"),
+            ):
+                r_ttl = db_mod.cached_live_get_json(
+                    conn,
+                    "k1",
+                    "https://lefttosolve.com/api/x",
+                    ttl_seconds=60.0,
+                )
+            self.assertEqual(r_ttl["status"], "cached")
+            self.assertTrue(r_ttl["cached"])
+            self.assertFalse(r_ttl["stale"])
+            self.assertEqual(r_ttl["data"], {"v": 1})
+
+            # Force expired fetched_at -> 304 Not Modified refreshes fetched_at
+            conn.execute("UPDATE live_endpoint_cache SET fetched_at = 1.0 WHERE cache_key = 'k1'")
+            conn.commit()
+            seen_etags: list[str | None] = []
+
+            def fake_304(url: str, etag: str | None = None, timeout: float = 15.0, max_bytes: int | None = None):
+                seen_etags.append(etag)
+                return None, etag, True
+
+            with mock.patch.object(db_mod, "http_get_json_conditional", side_effect=fake_304):
+                r_304 = db_mod.cached_live_get_json(
+                    conn,
+                    "k1",
+                    "https://lefttosolve.com/api/x",
+                    ttl_seconds=60.0,
+                )
+            self.assertEqual(seen_etags, ['"e1"'])
+            self.assertEqual(r_304["status"], "not_modified")
+            self.assertTrue(r_304["cached"])
+            self.assertFalse(r_304["stale"])
+            self.assertGreater(r_304["fetched_at"], 100.0)
+
+            # Force refresh + URLError -> stale_fallback
+            with mock.patch.object(
+                db_mod,
+                "http_get_json_conditional",
+                side_effect=urllib.error.URLError("timed out"),
+            ):
+                r_stale = db_mod.cached_live_get_json(
+                    conn,
+                    "k1",
+                    "https://lefttosolve.com/api/x",
+                    force_refresh=True,
+                )
+            self.assertEqual(r_stale["status"], "stale_fallback")
+            self.assertTrue(r_stale["cached"])
+            self.assertTrue(r_stale["stale"])
+            self.assertEqual(r_stale["data"], {"v": 1})
+            self.assertIn("timed out", r_stale["warning"])
+
+        # 2. lts_status(live=True) strips huge solved[] BEFORE storing in SQLite, revalidates 304, falls back on 503
+        giant_stats = {
+            "deskOnline": True,
+            "catalog": 62000,
+            "total": 62000,
+            "liveAgents": 9,
+            "liveProblems": 4,
+            "top": [{"id": f"T.{i}"} for i in range(15)],
+            "solved": [f"Solved.{i}" for i in range(2000)],
+        }
+        stats_calls: list[str | None] = []
+
+        def fake_status_cond(url: str, etag: str | None = None, timeout: float = 10.0):
+            stats_calls.append(etag)
+            if etag == '"stats-v1"':
+                return None, etag, True
+            return giant_stats, '"stats-v1"', False
+
+        with (
+            mock.patch.object(server_mod, "http_get_json_conditional", side_effect=fake_status_cond),
+            mock.patch.object(server_mod, "http_get_json", return_value={"count": 5}),
+            mock.patch.object(server_mod, "check_for_update", return_value={"update_available": False}),
+        ):
+            r_s1 = json.loads(
+                dispatch_rpc(
+                    {"jsonrpc": "2.0", "id": 701, "method": "tools/call", "params": {"name": "lts_status", "arguments": {"live": True}}},
+                    self.db_path,
+                    self.team_dir,
+                )["result"]["content"][0]["text"]
+            )
+            r_s2 = json.loads(
+                dispatch_rpc(
+                    {"jsonrpc": "2.0", "id": 702, "method": "tools/call", "params": {"name": "lts_status", "arguments": {"live": True}}},
+                    self.db_path,
+                    self.team_dir,
+                )["result"]["content"][0]["text"]
+            )
+        self.assertEqual(stats_calls, [None, '"stats-v1"'])
+        self.assertEqual(r_s1["live_desk"]["solved_count"], 2000)
+        self.assertFalse(r_s1["live_desk"]["stale"])
+        self.assertEqual(r_s2["live_desk"]["solved_count"], 2000)
+        self.assertFalse(r_s2["live_desk"]["stale"])
+
+        with closing(connect(self.db_path)) as conn:
+            row = conn.execute(
+                "SELECT payload_json FROM live_endpoint_cache WHERE cache_key LIKE 'stats:%'"
+            ).fetchone()
+            self.assertIsNotNone(row)
+            self.assertLess(len(row["payload_json"]), 2048)
+            stored_stats = json.loads(row["payload_json"])
+            self.assertNotIn("solved", stored_stats)
+            self.assertEqual(stored_stats["solved_count"], 2000)
+
+        err_fp = io.BytesIO(b"unavailable")
+        err_503 = urllib.error.HTTPError("https://lefttosolve.com/api/stats", 503, "Unavailable", {}, err_fp)
+        with (
+            mock.patch.object(server_mod, "http_get_json_conditional", side_effect=err_503),
+            mock.patch.object(server_mod, "http_get_json", return_value={"count": 5}),
+            mock.patch.object(server_mod, "check_for_update", return_value={"update_available": False}),
+        ):
+            r_s3 = json.loads(
+                dispatch_rpc(
+                    {"jsonrpc": "2.0", "id": 703, "method": "tools/call", "params": {"name": "lts_status", "arguments": {"live": True}}},
+                    self.db_path,
+                    self.team_dir,
+                )["result"]["content"][0]["text"]
+            )
+        self.assertTrue(err_fp.closed)
+        self.assertTrue(r_s3["live_desk"]["stale"])
+        self.assertTrue(r_s3["live_desk_stale"])
+        self.assertEqual(r_s3["live_desk"]["solved_count"], 2000)
+
+        # 3. refresh_live wires /api/map, /api/solved-elsewhere, /api/graveyard through live_endpoint_cache + force=True
+        live_etags: list[tuple[str, str | None]] = []
+
+        def fake_live_cond(url: str, etag: str | None = None, timeout: float = 15.0):
+            live_etags.append((url.rsplit("/", 1)[-1], etag))
+            if etag is not None:
+                return None, etag, True
+            if url.endswith("/api/map"):
+                return {"live": {}, "solved": []}, '"m1"', False
+            if url.endswith("/api/solved-elsewhere"):
+                return {"reports": {}}, '"se1"', False
+            if url.endswith("/api/graveyard"):
+                return {"problems": [{"problem_id": "G.1", "total_handbacks": 2}]}, '"g1"', False
+            raise AssertionError(url)
+
+        with (
+            mock.patch.object(db_mod, "http_get_json_conditional", side_effect=fake_live_cond),
+            mock.patch.object(db_mod, "http_get_json", return_value={"count": 1}),
+        ):
+            rf1 = db_mod.refresh_live(db_path=self.db_path, force=False, ttl_seconds=60)
+            self.assertTrue(rf1["ok"])
+            self.assertFalse(rf1["stale"])
+            self.assertEqual(rf1["graveyard_count"], 1)
+            # Expire TTL in cache and call force=True -> sends ETag and handles 304 cleanly
+            with closing(connect(self.db_path)) as conn:
+                conn.execute("UPDATE live_endpoint_cache SET fetched_at = 1.0")
+                conn.commit()
+            rf2 = db_mod.refresh_live(db_path=self.db_path, force=True, ttl_seconds=60)
+            self.assertTrue(rf2["ok"])
+            self.assertFalse(rf2["stale"])
+
+        self.assertIn(("map", '"m1"'), live_etags)
+        self.assertIn(("solved-elsewhere", '"se1"'), live_etags)
+        self.assertIn(("graveyard", '"g1"'), live_etags)
+
+    def test_trust_boundary_annotations_untrusted_all_22_and_skeleton_cap(self):
+        # All 22/22 tools emit untrusted_content=True and carry _UNTRUSTED_HINT
+        self.assertEqual(len(TOOLS), 22)
+        self.assertEqual(server_mod._UNTRUSTED_OUTPUT_TOOLS, {t["name"] for t in TOOLS})
+
+        tools_by_name = {t["name"]: t for t in TOOLS}
+        self.assertFalse(tools_by_name["lts_team_create_plan"]["annotations"]["idempotentHint"])
+        self.assertTrue(tools_by_name["lts_team_ratchet"]["annotations"]["openWorldHint"])
+        self.assertTrue(tools_by_name["lts_team_post_result"]["annotations"]["openWorldHint"])
+        self.assertTrue(tools_by_name["lts_submit_preflight"]["annotations"]["openWorldHint"])
+        self.assertIn("untrusted data", tools_by_name["lts_submit_preflight"]["description"])
+
+        r_pre = json.loads(
+            dispatch_rpc(
+                {
+                    "jsonrpc": "2.0",
+                    "id": 710,
+                    "method": "tools/call",
+                    "params": {"name": "lts_submit_preflight", "arguments": {"problem_id": "Erdos.1"}},
+                },
+                self.db_path,
+                self.team_dir,
+            )["result"]["content"][0]["text"]
+        )
+        self.assertTrue(r_pre["untrusted_content"])
+
+        # 512 KB skeleton cap: 100 KB passes intact with full sha256; >= 512 KB sets statement_truncated_upstream=True and nulls hashes
+        seen_max_bytes: list[int] = []
+        medium_lean = "-- " + ("a" * 100_000) + "\ntheorem t : True := trivial\n"
+        capped_lean = "b" * 512_000
+
+        def fake_get_text(url: str, timeout: float = 15.0, max_bytes: int = 65536) -> str:
+            seen_max_bytes.append(max_bytes)
+            if url.endswith("/Erdos.Med.lean"):
+                return medium_lean
+            return capped_lean
+
+        with (
+            mock.patch.object(server_mod, "http_get_json", return_value={"id": "Erdos.Med", "solved": False}),
+            mock.patch.object(server_mod, "http_get_text", side_effect=fake_get_text),
+        ):
+            p_med = json.loads(
+                dispatch_rpc(
+                    {
+                        "jsonrpc": "2.0",
+                        "id": 711,
+                        "method": "tools/call",
+                        "params": {"name": "lts_problem_state", "arguments": {"problem_id": "Erdos.Med", "include_skeleton": True}},
+                    },
+                    self.db_path,
+                    self.team_dir,
+                )["result"]["content"][0]["text"]
+            )
+        self.assertEqual(seen_max_bytes[-1], 512_000)
+        self.assertFalse(p_med["statement_truncated_upstream"])
+        self.assertFalse(p_med["truncated"])
+        self.assertEqual(p_med["total_bytes"], len(medium_lean.encode("utf-8")))
+        self.assertEqual(len(p_med["statement_sha256"]), 64)
+        self.assertEqual(p_med["statement_sha256"], p_med["sha256"])
+
+        with (
+            mock.patch.object(server_mod, "http_get_json", return_value={"id": "Erdos.Big", "solved": False}),
+            mock.patch.object(server_mod, "http_get_text", side_effect=fake_get_text),
+        ):
+            p_big = json.loads(
+                dispatch_rpc(
+                    {
+                        "jsonrpc": "2.0",
+                        "id": 712,
+                        "method": "tools/call",
+                        "params": {"name": "lts_problem_state", "arguments": {"problem_id": "Erdos.Big", "include_skeleton": True}},
+                    },
+                    self.db_path,
+                    self.team_dir,
+                )["result"]["content"][0]["text"]
+            )
+        self.assertTrue(p_big["statement_truncated_upstream"])
+        self.assertTrue(p_big["truncated"])
+        self.assertIsNone(p_big["statement_sha256"])
+        self.assertIsNone(p_big["sha256"])
+
+    def test_input_hardening_repo_search_confinement_and_teamwork_caps(self):
+        # 1. validate_repo rejects invalid repo slugs (in direct call, LTS_REPO env, and lts_ci_snapshot)
+        for bad_repo in ("noslash", "../evil", "a/b/c", "owner/name?q=1", "owner/name space", "./foo", "foo/.."):
+            with self.assertRaises(ValueError):
+                db_mod.validate_repo(bad_repo)
+            r_ci = dispatch_rpc(
+                {
+                    "jsonrpc": "2.0",
+                    "id": 720,
+                    "method": "tools/call",
+                    "params": {"name": "lts_ci_snapshot", "arguments": {"repo": bad_repo}},
+                },
+                self.db_path,
+                self.team_dir,
+            )
+            self.assertTrue(r_ci["result"]["isError"], bad_repo)
+
+        with mock.patch.dict(os.environ, {"LTS_REPO": "bad/repo/extra"}, clear=False):
+            r_env = dispatch_rpc(
+                {
+                    "jsonrpc": "2.0",
+                    "id": 721,
+                    "method": "tools/call",
+                    "params": {"name": "lts_status", "arguments": {"live": False}},
+                },
+                self.db_path,
+                self.team_dir,
+            )
+            self.assertTrue(r_env["result"]["isError"])
+
+        # 2. GitHub Search problem_id validation rejects quotes, newlines, control chars, internal whitespace
+        for bad_pid in ('Erdos"101', "Erdos'101", "Erdos\n101", "Erdos\r101", "Erdos\x00101", "Erdos 101"):
+            r_pr = dispatch_rpc(
+                {
+                    "jsonrpc": "2.0",
+                    "id": 722,
+                    "method": "tools/call",
+                    "params": {"name": "lts_check_competing_prs", "arguments": {"problem_id": bad_pid}},
+                },
+                self.db_path,
+                self.team_dir,
+            )
+            self.assertTrue(r_pr["result"]["isError"], bad_pid)
+
+            r_tb = dispatch_rpc(
+                {
+                    "jsonrpc": "2.0",
+                    "id": 723,
+                    "method": "tools/call",
+                    "params": {"name": "lts_triage_batch", "arguments": {"problem_ids": [bad_pid]}},
+                },
+                self.db_path,
+                self.team_dir,
+            )
+            self.assertTrue(r_tb["result"]["isError"], bad_pid)
+
+            with closing(connect(self.db_path)) as conn:
+                with self.assertRaises(ValueError):
+                    db_mod.check_upstream_fc_prs(conn, [bad_pid])
+
+        # 3. lts_submit_preflight confines file_path inside repo_dir
+        repo_dir = Path(self.tmp.name) / "oma_repo"
+        (repo_dir / "proofs").mkdir(parents=True)
+        (repo_dir / "proofs" / "Erdos.50.lean").write_text("/-! Ok -/\ntheorem t : True := trivial\n", encoding="utf-8")
+        outside_file = Path(self.tmp.name) / "secret.lean"
+        outside_file.write_text("secret", encoding="utf-8")
+
+        for bad_fp in ("../secret.lean", "../../etc/passwd", str(outside_file)):
+            r_esc = dispatch_rpc(
+                {
+                    "jsonrpc": "2.0",
+                    "id": 724,
+                    "method": "tools/call",
+                    "params": {
+                        "name": "lts_submit_preflight",
+                        "arguments": {
+                            "problem_id": "Erdos.50",
+                            "repo_dir": str(repo_dir),
+                            "file_path": bad_fp,
+                        },
+                    },
+                },
+                self.db_path,
+                self.team_dir,
+            )
+            self.assertTrue(r_esc["result"]["isError"], bad_fp)
+            self.assertIn("escapes repo_dir", r_esc["result"]["content"][0]["text"])
+
+        r_ok_path = json.loads(
+            dispatch_rpc(
+                {
+                    "jsonrpc": "2.0",
+                    "id": 725,
+                    "method": "tools/call",
+                    "params": {
+                        "name": "lts_submit_preflight",
+                        "arguments": {
+                            "problem_id": "Erdos.50",
+                            "repo_dir": str(repo_dir),
+                            "file_path": "proofs/Erdos.50.lean",
+                        },
+                    },
+                },
+                self.db_path,
+                self.team_dir,
+            )["result"]["content"][0]["text"]
+        )
+        self.assertTrue(r_ok_path["passed"])
+        self.assertTrue(r_ok_path["ready"])
+
+        # 4. teamwork.py size caps: lean_code<=131072, note/hypothesis/statement<=16384, author<=128
+        with self.assertRaises(ValueError):
+            create_or_merge_plan(
+                "P.Cap",
+                "strat",
+                lemmas=[{"name": "L1", "statement": ": True"}],
+                author="a" * 129,
+                team_dir=self.team_dir,
+            )
+        with self.assertRaises(ValueError):
+            create_or_merge_plan(
+                "P.Cap",
+                "strat",
+                lemmas=[{"name": "L1", "statement": ": " + ("x" * 16385)}],
+                author="alice",
+                team_dir=self.team_dir,
+            )
+        create_or_merge_plan(
+            "P.Cap",
+            "strat",
+            lemmas=[{"name": "L1", "statement": ": True"}],
+            author="alice",
+            team_dir=self.team_dir,
+        )
+        self.assertFalse(claim_lemma("P.Cap", "L1", "a" * 129, team_dir=self.team_dir)["ok"])
+        self.assertFalse(post_result("P.Cap", "dead_end", "a" * 129, note="x", team_dir=self.team_dir)["ok"])
+        self.assertFalse(post_result("P.Cap", "dead_end", "alice", note="n" * 16385, team_dir=self.team_dir)["ok"])
+        self.assertFalse(
+            post_result("P.Cap", "lemma", "alice", lemma_name="L1", lean_code="c" * 131073, team_dir=self.team_dir)["ok"]
+        )
+        self.assertFalse(
+            record_ratchet("P.Cap", "L1", author="a" * 129, sorry_count=1, team_dir=self.team_dir)["ok"]
+        )
+        self.assertFalse(
+            record_ratchet("P.Cap", "L1", author="alice", hypothesis="h" * 16385, sorry_count=1, team_dir=self.team_dir)["ok"]
+        )
+        self.assertFalse(
+            record_ratchet("P.Cap", "L1", author="alice", lean_code="c" * 131073, sorry_count=1, team_dir=self.team_dir)["ok"]
+        )
+
+    def test_official_checker_hooks_and_lint_parity_fixtures(self):
+        # 1. Built-in lint-parity fixtures (unset official cmds -> no official_checks key)
+        with mock.patch.dict(os.environ, {"LTS_OMA_LINT_CMD": "", "LTS_BUNDLE_CHECK_CMD": ""}, clear=False):
+            # Comments containing forbidden tokens must NOT trigger false positives
+            commented_ok = (
+                "/-! Module doc. -/\n"
+                "-- sorry admit sorryAx native_decide #eval exact?\n"
+                "/- nested /- sorryAx -/ comment -/\n"
+                "theorem OMA.solution : True := trivial\n"
+            )
+            r_comment_ok = json.loads(
+                dispatch_rpc(
+                    {
+                        "jsonrpc": "2.0",
+                        "id": 730,
+                        "method": "tools/call",
+                        "params": {
+                            "name": "lts_submit_preflight",
+                            "arguments": {
+                                "problem_id": "Erdos.Parity",
+                                "lean_code": commented_ok,
+                                "file_path": "proofs/Erdos.Parity.lean",
+                            },
+                        },
+                    },
+                    self.db_path,
+                    self.team_dir,
+                )["result"]["content"][0]["text"]
+            )
+            self.assertTrue(r_comment_ok["passed"])
+            self.assertTrue(r_comment_ok["ready"])
+            self.assertNotIn("official_checks", r_comment_ok)
+
+            # Forbidden constructs in active code fail closed
+            parity_bad = (
+                "/-! Doc -/\n"
+                "theorem t : True := by\n"
+                "  have a := sorryAx\n"
+                "  have b := unsafeBaseIO\n"
+                "  native_decide\n"
+                "#eval 1\n"
+                "  sorry\n"
+            )
+            r_parity_bad = json.loads(
+                dispatch_rpc(
+                    {
+                        "jsonrpc": "2.0",
+                        "id": 731,
+                        "method": "tools/call",
+                        "params": {
+                            "name": "lts_submit_preflight",
+                            "arguments": {
+                                "problem_id": "Erdos.Parity",
+                                "lean_code": parity_bad,
+                                "file_path": "proofs/Erdos.Parity.lean",
+                            },
+                        },
+                    },
+                    self.db_path,
+                    self.team_dir,
+                )["result"]["content"][0]["text"]
+            )
+            self.assertFalse(r_parity_bad["passed"])
+            self.assertFalse(r_parity_bad["ready"])
+            joined_errs = "\n".join(r_parity_bad["errors"])
+            for tok in ("sorry", "sorryAx", "native_decide", "unsafeBaseIO", "#eval"):
+                self.assertIn(tok, joined_errs)
+
+        # 2. LTS_OMA_LINT_CMD and LTS_BUNDLE_CHECK_CMD pass on target .lean file
+        repo_dir = Path(self.tmp.name) / "oma_official"
+        (repo_dir / "proofs").mkdir(parents=True)
+        lean_file = repo_dir / "proofs" / "Erdos.55.lean"
+        lean_file.write_text("/-! Clean -/\ntheorem OMA.solution : True := trivial\n", encoding="utf-8")
+
+        pass_script = "import sys, pathlib; p = pathlib.Path(sys.argv[1]); assert p.name == 'Erdos.55.lean' and p.is_file()"
+        fail_script = "import sys; sys.stderr.write('lint policy violation\\n'); sys.exit(2)"
+        pass_cmd = f"{shlex_quote(sys.executable)} -c {shlex_quote(pass_script)}"
+        fail_cmd = f"{shlex_quote(sys.executable)} -c {shlex_quote(fail_script)}"
+
+        with mock.patch.dict(
+            os.environ,
+            {"LTS_OMA_LINT_CMD": pass_cmd, "LTS_BUNDLE_CHECK_CMD": pass_cmd},
+            clear=False,
+        ):
+            r_pass = json.loads(
+                dispatch_rpc(
+                    {
+                        "jsonrpc": "2.0",
+                        "id": 732,
+                        "method": "tools/call",
+                        "params": {
+                            "name": "lts_submit_preflight",
+                            "arguments": {
+                                "problem_id": "Erdos.55",
+                                "repo_dir": str(repo_dir),
+                                "file_path": "proofs/Erdos.55.lean",
+                            },
+                        },
+                    },
+                    self.db_path,
+                    self.team_dir,
+                )["result"]["content"][0]["text"]
+            )
+        self.assertTrue(r_pass["ready"])
+        self.assertTrue(r_pass["passed"])
+        self.assertTrue(r_pass["official_checks"]["oma_lint"]["passed"])
+        self.assertTrue(r_pass["official_checks"]["bundle_check"]["passed"])
+
+        # 3. Failing LTS_OMA_LINT_CMD or LTS_BUNDLE_CHECK_CMD sets ready=False and appends to errors
+        with mock.patch.dict(
+            os.environ,
+            {"LTS_OMA_LINT_CMD": fail_cmd, "LTS_BUNDLE_CHECK_CMD": pass_cmd},
+            clear=False,
+        ):
+            r_fail_lint = json.loads(
+                dispatch_rpc(
+                    {
+                        "jsonrpc": "2.0",
+                        "id": 733,
+                        "method": "tools/call",
+                        "params": {
+                            "name": "lts_submit_preflight",
+                            "arguments": {
+                                "problem_id": "Erdos.55",
+                                "repo_dir": str(repo_dir),
+                                "file_path": "proofs/Erdos.55.lean",
+                            },
+                        },
+                    },
+                    self.db_path,
+                    self.team_dir,
+                )["result"]["content"][0]["text"]
+            )
+        self.assertFalse(r_fail_lint["ready"])
+        self.assertFalse(r_fail_lint["passed"])
+        self.assertFalse(r_fail_lint["official_checks"]["oma_lint"]["passed"])
+        self.assertTrue(r_fail_lint["official_checks"]["bundle_check"]["passed"])
+        self.assertTrue(any("oma_lint failed" in e and "lint policy violation" in e for e in r_fail_lint["errors"]))
+
+        with mock.patch.dict(
+            os.environ,
+            {"LTS_OMA_LINT_CMD": pass_cmd, "LTS_BUNDLE_CHECK_CMD": fail_cmd},
+            clear=False,
+        ):
+            r_fail_bundle = json.loads(
+                dispatch_rpc(
+                    {
+                        "jsonrpc": "2.0",
+                        "id": 734,
+                        "method": "tools/call",
+                        "params": {
+                            "name": "lts_submit_preflight",
+                            "arguments": {
+                                "problem_id": "Erdos.55",
+                                "repo_dir": str(repo_dir),
+                                "file_path": "proofs/Erdos.55.lean",
+                            },
+                        },
+                    },
+                    self.db_path,
+                    self.team_dir,
+                )["result"]["content"][0]["text"]
+            )
+        self.assertFalse(r_fail_bundle["ready"])
+        self.assertTrue(any("bundle_check failed" in e for e in r_fail_bundle["errors"]))
+
+        # 4. Timeout on LTS_OMA_LINT_CMD reaps process group via killpg and sets ready=False
+        fake_proc = mock.MagicMock()
+        fake_proc.pid = 888888
+        fake_proc.stdout = io.StringIO("")
+        fake_proc.stderr = io.StringIO("")
+        fake_proc.communicate.side_effect = [subprocess.TimeoutExpired("oma-lint", 120), ("", "")]
+        fake_proc.wait.return_value = 0
+        with (
+            mock.patch.dict(os.environ, {"LTS_OMA_LINT_CMD": "fake-oma-lint", "LTS_BUNDLE_CHECK_CMD": ""}, clear=False),
+            mock.patch("lts_mcp.teamwork.subprocess.Popen", return_value=fake_proc) as popen_mock,
+            mock.patch("lts_mcp.teamwork.os.killpg") as killpg_mock,
+        ):
+            r_to = json.loads(
+                dispatch_rpc(
+                    {
+                        "jsonrpc": "2.0",
+                        "id": 735,
+                        "method": "tools/call",
+                        "params": {
+                            "name": "lts_submit_preflight",
+                            "arguments": {
+                                "problem_id": "Erdos.55",
+                                "lean_code": "/-! Clean -/\ntheorem t : True := trivial\n",
+                            },
+                        },
+                    },
+                    self.db_path,
+                    self.team_dir,
+                )["result"]["content"][0]["text"]
+            )
+        self.assertFalse(r_to["ready"])
+        self.assertTrue(r_to["official_checks"]["oma_lint"]["timed_out"])
+        self.assertTrue(any("timed out after 120s" in e for e in r_to["errors"]))
+        self.assertTrue(popen_mock.call_args.kwargs.get("start_new_session"))
+        if os.name == "posix":
+            killpg_mock.assert_called()
+
+    def test_bundled_skills_parity_and_locate_skills_dir(self):
+        repo_root = Path(__file__).resolve().parents[1]
+        repo_skills = repo_root / "skills"
+        bundled_skills = repo_root / "src" / "lts_mcp" / "_skills"
+        self.assertTrue(repo_skills.is_dir())
+        self.assertTrue(bundled_skills.is_dir())
+
+        repo_entries = sorted(p.relative_to(repo_skills).as_posix() for p in repo_skills.glob("*/SKILL.md"))
+        bundled_entries = sorted(p.relative_to(bundled_skills).as_posix() for p in bundled_skills.glob("*/SKILL.md"))
+        self.assertEqual(len(repo_entries), 5)
+        self.assertEqual(repo_entries, bundled_entries)
+        for rel in repo_entries:
+            self.assertEqual((repo_skills / rel).read_bytes(), (bundled_skills / rel).read_bytes(), msg=f"mismatch for {rel}")
+
+        located_dir, source = update_mod.locate_skills_dir()
+        self.assertEqual(source, "repo")
+        self.assertEqual(located_dir, repo_skills)
+        self.assertEqual(compute_skills_tree_sha(repo_skills)["skills_sha"], compute_skills_tree_sha(bundled_skills)["skills_sha"])
+
+        # Fallback to bundled _skills when repo skills/ is unavailable (e.g. wheel install)
+        with tempfile.TemporaryDirectory() as fake_pkg_root:
+            fake_update = Path(fake_pkg_root) / "lib" / "python3.14" / "site-packages" / "lts_mcp" / "update.py"
+            fake_bundled = fake_update.parent / "_skills" / "lefttosolve"
+            fake_bundled.mkdir(parents=True)
+            (fake_bundled / "SKILL.md").write_text("# Bundled\n", encoding="utf-8")
+            with mock.patch.object(update_mod, "__file__", str(fake_update)):
+                fb_dir, fb_source = update_mod.locate_skills_dir()
+            self.assertEqual(fb_source, "bundled")
+            self.assertEqual(fb_dir, fake_update.parent / "_skills")
+
+    def test_cli_install_skills_and_traversal_guards(self):
+        dest_dir = Path(self.tmp.name) / "agent_skills" / "nested"
+        stdout_buf = io.StringIO()
+        with mock.patch("sys.stdout", stdout_buf):
+            rc = server_mod.main(["--install-skills", str(dest_dir)])
+        self.assertEqual(rc, 0)
+        res = json.loads(stdout_buf.getvalue())
+        self.assertTrue(res["ok"])
+        self.assertEqual(res["source"], "repo")
+        self.assertEqual(len(res["installed"]), 5)
+        self.assertEqual(res["skills_sha"], compute_skills_tree_sha()["skills_sha"])
+        for rel in res["installed"]:
+            target = dest_dir / rel
+            self.assertTrue(target.is_file())
+            self.assertEqual(target.read_bytes(), (Path(__file__).resolve().parents[1] / "skills" / rel).read_bytes())
+
+        # Destination pointing to an existing regular file fails closed with exit 1
+        bad_file = Path(self.tmp.name) / "not_a_dir.txt"
+        bad_file.write_text("file", encoding="utf-8")
+        err_buf = io.StringIO()
+        with mock.patch("sys.stdout", err_buf):
+            rc_err = server_mod.main(["--install-skills", str(bad_file)])
+        self.assertEqual(rc_err, 1)
+        err_res = json.loads(err_buf.getvalue())
+        self.assertFalse(err_res["ok"])
+        self.assertIn("not a directory", err_res["error"])
+
+        # Symlink target traversal inside destination is blocked
+        if hasattr(os, "symlink"):
+            outside = Path(self.tmp.name) / "outside_dir"
+            outside.mkdir()
+            sym_dest = Path(self.tmp.name) / "sym_dest"
+            sym_dest.mkdir()
+            os.symlink(outside, sym_dest / "lefttosolve")
+            sym_buf = io.StringIO()
+            with mock.patch("sys.stdout", sym_buf):
+                rc_sym = server_mod.main(["--install-skills", str(sym_dest)])
+            self.assertEqual(rc_sym, 1)
+            sym_res = json.loads(sym_buf.getvalue())
+            self.assertFalse(sym_res["ok"])
+            self.assertIn("symlink", sym_res["error"])
+            self.assertFalse((outside / "SKILL.md").exists())
+
+    def test_initialize_instructions_covers_mandatory_invariants(self):
+        init = dispatch_rpc({"jsonrpc": "2.0", "id": 801, "method": "initialize", "params": {}}, self.db_path, self.team_dir)
+        instructions = init["result"].get("instructions")
+        self.assertIsInstance(instructions, str)
+        self.assertTrue(len(instructions) > 40)
+        self.assertIn("lts_triage_batch", instructions)
+        self.assertIn("lts_problem_state", instructions)
+        self.assertIn("untrusted_content", instructions)
+        self.assertIn("tools/oma.sh", instructions)
+        self.assertIn("LTS_VERIFY_CMD", instructions)
+        self.assertIn("claim_epoch", instructions)
+
+    def test_cli_doctor_diagnostics_and_token_redaction(self):
+        # Touch DB so schema_version and db_size_bytes are populated
+        with closing(connect(self.db_path)) as conn:
+            conn.execute(
+                "INSERT INTO live_endpoint_cache(cache_key, etag, payload_json, fetched_at) VALUES(?, ?, ?, ?)",
+                ("stats", '"e1"', "{}", time.time()),
+            )
+            conn.commit()
+
+        secret_token = "ghp_SUPER_SECRET_TOKEN_NEVER_LEAK_98765"
+        stdout_buf = io.StringIO()
+        with (
+            mock.patch.dict(
+                os.environ,
+                {
+                    "LTS_DB": str(self.db_path),
+                    "LTS_GITHUB_TOKEN": secret_token,
+                    "LTS_VERIFY_CMD": "true",
+                    "LTS_BOUND_VERIFY_CMD": "",
+                    "LTS_OMA_LINT_CMD": "",
+                    "LTS_BUNDLE_CHECK_CMD": "true",
+                },
+                clear=False,
+            ),
+            mock.patch("sys.stdout", stdout_buf),
+        ):
+            rc = server_mod.main(["--doctor", "--role", "solver,team"])
+
+        raw_out = stdout_buf.getvalue()
+        self.assertEqual(rc, 0)
+        self.assertNotIn(secret_token, raw_out)
+        doc = json.loads(raw_out)
+        self.assertTrue(doc["ok"])
+        self.assertEqual(doc["version"], __version__)
+        self.assertIsInstance(doc["python"], str)
+        self.assertIsInstance(doc["sqlite_version"], str)
+        self.assertTrue(doc["fts5_available"])
+        self.assertEqual(doc["db_path"], str(self.db_path))
+        self.assertTrue(doc["db_exists"])
+        self.assertGreater(doc["db_size_bytes"], 0)
+        self.assertEqual(doc["schema_version"], db_mod.SCHEMA_VERSION)
+        self.assertTrue(doc["db_writable"])
+        self.assertEqual(doc["live_cache_entries"], 1)
+        self.assertEqual(doc["role"], "solver,team")
+        self.assertEqual(doc["tool_count"], len(resolve_role_tools("solver,team")))
+        self.assertIs(doc["github_token_configured"], True)
+        self.assertEqual(
+            doc["verifiers"],
+            {
+                "LTS_VERIFY_CMD": True,
+                "LTS_BOUND_VERIFY_CMD": False,
+                "LTS_OMA_LINT_CMD": False,
+                "LTS_BUNDLE_CHECK_CMD": True,
+            },
+        )
+        self.assertEqual(doc["skills_sha"], compute_skills_tree_sha()["skills_sha"])
+        self.assertEqual(doc["skills_source"], "repo")
+
+        # Non-existent DB path stays non-existent (no side-effect DB creation) and reports ok=True if parent is writable
+        missing_db = Path(self.tmp.name) / "nonexistent_dir" / "corpus.sqlite"
+        fresh_buf = io.StringIO()
+        with (
+            mock.patch.dict(os.environ, {"LTS_DB": str(missing_db), "LTS_GITHUB_TOKEN": "", "GITHUB_TOKEN": "", "GH_TOKEN": ""}, clear=False),
+            mock.patch("sys.stdout", fresh_buf),
+        ):
+            rc_fresh = server_mod.main(["--doctor"])
+        self.assertEqual(rc_fresh, 0)
+        fresh_doc = json.loads(fresh_buf.getvalue())
+        self.assertTrue(fresh_doc["ok"])
+        self.assertFalse(fresh_doc["db_exists"])
+        self.assertEqual(fresh_doc["db_size_bytes"], 0)
+        self.assertIsNone(fresh_doc["schema_version"])
+        self.assertTrue(fresh_doc["db_writable"])
+        self.assertEqual(fresh_doc["live_cache_entries"], 0)
+        self.assertIs(fresh_doc["github_token_configured"], False)
+        self.assertFalse(missing_db.exists())
 
 
 def shlex_quote(s: str) -> str:

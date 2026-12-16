@@ -14,6 +14,7 @@ except ImportError:  # pragma: no cover - Windows fallback
     fcntl = None  # type: ignore[assignment]
 import gzip
 import http.client
+import inspect
 import io
 import json
 import os
@@ -41,7 +42,8 @@ DEFAULT_WIKI = os.environ.get("LTS_WIKI", "https://wiki.lefttosolve.com").rstrip
 DEFAULT_REPO = os.environ.get("LTS_REPO", "lefttosolve2/open-math-agents")
 DEFAULT_DB = Path(os.environ.get("LTS_DB", Path.home() / ".cache" / "lts-mcp" / "corpus.sqlite"))
 USER_AGENT = f"lts-mcp/{__version__} (+https://github.com/hawktalktech/lts-mcp)"
-SCHEMA_VERSION = 6
+SCHEMA_VERSION = 7
+DEFAULT_LIVE_JSON_MAX_BYTES = 16 * 1024 * 1024
 
 _ORIG_URLOPEN = urllib.request.urlopen
 _SSL_CONTEXT = ssl.create_default_context()
@@ -301,8 +303,11 @@ def http_get_json_conditional(
     url: str,
     etag: str | None = None,
     timeout: float = 20.0,
+    max_bytes: int | None = None,
 ) -> tuple[Any, str | None, bool]:
     """GET JSON with optional If-None-Match ETag. Returns (data_or_None, etag, not_modified)."""
+    if max_bytes is not None and max_bytes <= 0:
+        raise ValueError(f"max_bytes must be positive (got {max_bytes})")
     base_headers = {
         "User-Agent": USER_AGENT,
         "Accept": "application/json",
@@ -315,9 +320,14 @@ def http_get_json_conditional(
         req = urllib.request.Request(url, headers=_attach_github_auth(url, base_headers))
         try:
             with urllib.request.urlopen(req, timeout=timeout) as resp:
-                raw = resp.read()
-                if (resp.headers.get("Content-Encoding", "") or "").lower() == "gzip":
-                    raw = gzip.decompress(raw)
+                if max_bytes is not None:
+                    raw, _ = _read_bounded_stream(resp, max_bytes)
+                    if len(raw) > max_bytes:
+                        raise ValueError(f"JSON response exceeded max_bytes ({max_bytes})")
+                else:
+                    raw = resp.read()
+                    if (resp.headers.get("Content-Encoding", "") or "").lower() == "gzip":
+                        raw = gzip.decompress(raw)
                 new_etag = resp.headers.get("ETag")
                 return json.loads(raw.decode("utf-8", "replace")), new_etag, False
         except urllib.error.HTTPError as exc:
@@ -327,6 +337,11 @@ def http_get_json_conditional(
             raise
 
     def _handle_json(resp: http.client.HTTPResponse) -> tuple[Any, bool]:
+        if max_bytes is not None:
+            raw, keep_conn = _read_bounded_stream(resp, max_bytes)
+            if len(raw) > max_bytes:
+                raise ValueError(f"JSON response exceeded max_bytes ({max_bytes})")
+            return json.loads(raw.decode("utf-8", "replace")), keep_conn
         raw = resp.read()
         if (resp.getheader("Content-Encoding", "") or "").lower() == "gzip":
             raw = gzip.decompress(raw)
@@ -344,6 +359,10 @@ def http_get_json_conditional(
 def http_get_json(url: str, timeout: float = 20.0) -> Any:
     data, _, _ = http_get_json_conditional(url, timeout=timeout)
     return data
+
+
+_ORIG_DB_HTTP_GET_JSON = http_get_json
+_ORIG_DB_HTTP_GET_JSON_CONDITIONAL = http_get_json_conditional
 
 
 def http_get_text(url: str, timeout: float = 15.0, max_bytes: int = 65536) -> str:
@@ -420,6 +439,13 @@ def init_schema(conn: sqlite3.Connection) -> None:
             etag TEXT,
             payload_json TEXT,
             not_found INTEGER NOT NULL DEFAULT 0,
+            fetched_at REAL NOT NULL
+        );
+
+        CREATE TABLE IF NOT EXISTS live_endpoint_cache (
+            cache_key TEXT PRIMARY KEY,
+            etag TEXT,
+            payload_json TEXT NOT NULL,
             fetched_at REAL NOT NULL
         );
 
@@ -839,39 +865,296 @@ def upsert_graveyard_rows(
     return len(parsed_rows)
 
 
+_SAFE_REPO_RE = re.compile(r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$")
+
+
+def validate_repo(repo: str) -> str:
+    """Validate a GitHub repository slug against `owner/name` with no traversal or whitespace."""
+    if not isinstance(repo, str):
+        raise ValueError("invalid GitHub repo: must be a string")
+    cleaned = repo.strip()
+    if not _SAFE_REPO_RE.fullmatch(cleaned) or ".." in cleaned:
+        raise ValueError(f"invalid GitHub repo {repo!r}: expected 'owner/name'")
+    owner, name = cleaned.split("/", 1)
+    if owner in (".", "..") or name in (".", ".."):
+        raise ValueError(f"invalid GitHub repo {repo!r}: expected 'owner/name'")
+    return cleaned
+
+
+def validate_search_problem_id(problem_id: str) -> str:
+    """Validate a problem_id used in GitHub Search queries (reject quotes, newlines, control chars, whitespace)."""
+    if not isinstance(problem_id, str):
+        raise ValueError("invalid problem_id: must be a string")
+    if any(ch in ('"', "'", "\r", "\n", "\t") or ord(ch) < 32 or ord(ch) == 127 for ch in problem_id):
+        raise ValueError(
+            f"invalid problem_id for GitHub search: quotes and control chars are not allowed ({problem_id!r})"
+        )
+    cleaned = problem_id.strip(" ")
+    if not cleaned:
+        raise ValueError("invalid problem_id: must be a non-empty string")
+    if any(ch.isspace() for ch in cleaned):
+        raise ValueError(
+            f"invalid problem_id for GitHub search: whitespace is not allowed ({problem_id!r})"
+        )
+    return cleaned
+
+
+def _slim_stats_payload(raw: Any) -> Any:
+    """Strip the huge `solved` array and unused bloat from `/api/stats` before caching."""
+    if not isinstance(raw, dict):
+        return raw
+    top = raw.get("top")
+    solved = raw.get("solved")
+    return {
+        "deskOnline": raw.get("deskOnline"),
+        "catalog": raw.get("catalog"),
+        "total": raw.get("total"),
+        "liveAgents": raw.get("liveAgents"),
+        "liveProblems": raw.get("liveProblems"),
+        "top": top[:10] if isinstance(top, list) else [],
+        "solved_count": len(solved) if isinstance(solved, list) else raw.get("solved_count"),
+        "degraded_desk": detect_degraded_desk(raw),
+    }
+
+
+def _accepts_max_bytes(fn: Callable[..., Any]) -> bool:
+    target = getattr(fn, "side_effect", None)
+    check_fn = target if callable(target) else fn
+    try:
+        sig = inspect.signature(check_fn)
+    except (ValueError, TypeError):
+        return False
+    return "max_bytes" in sig.parameters or any(
+        p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values()
+    )
+
+
+def cached_live_get_json(
+    conn: sqlite3.Connection,
+    cache_key: str,
+    url: str,
+    *,
+    ttl_seconds: float = 60.0,
+    force_refresh: bool = False,
+    max_bytes: int = DEFAULT_LIVE_JSON_MAX_BYTES,
+    timeout: float = 15.0,
+    transform: Callable[[Any], Any] | None = None,
+    _http_get_conditional: Callable[..., tuple[Any, str | None, bool]] | None = None,
+    _http_get_json: Callable[..., Any] | None = None,
+) -> dict[str, Any]:
+    """Fetch JSON from a live endpoint with SQLite TTL + ETag 304 caching and stale fallback."""
+    now = time.time()
+    row = conn.execute(
+        "SELECT etag, payload_json, fetched_at FROM live_endpoint_cache WHERE cache_key = ?",
+        (cache_key,),
+    ).fetchone()
+
+    cached_data: Any = None
+    has_cached = False
+    cached_etag: str | None = None
+    cached_fetched_at = 0.0
+    if row is not None:
+        cached_fetched_at = float(row["fetched_at"])
+        try:
+            cached_data = json.loads(row["payload_json"])
+            has_cached = True
+            cached_etag = (str(row["etag"]) or None) if row["etag"] else None
+        except (ValueError, TypeError):
+            cached_data = None
+            has_cached = False
+
+    if not force_refresh and has_cached and float(ttl_seconds) > 0 and (now - cached_fetched_at) < float(ttl_seconds):
+        return {
+            "data": cached_data,
+            "cached": True,
+            "stale": False,
+            "fetched_at": cached_fetched_at,
+            "etag": cached_etag,
+            "status": "cached",
+            "warning": None,
+        }
+
+    req_etag = cached_etag if has_cached else None
+
+    def _invoke_fetch() -> tuple[Any, str | None, bool]:
+        if _http_get_conditional is not None:
+            if _accepts_max_bytes(_http_get_conditional):
+                return _http_get_conditional(url, etag=req_etag, timeout=timeout, max_bytes=max_bytes)
+            return _http_get_conditional(url, etag=req_etag, timeout=timeout)
+        if http_get_json_conditional is not _ORIG_DB_HTTP_GET_JSON_CONDITIONAL:
+            if _accepts_max_bytes(http_get_json_conditional):
+                return http_get_json_conditional(url, etag=req_etag, timeout=timeout, max_bytes=max_bytes)
+            return http_get_json_conditional(url, etag=req_etag, timeout=timeout)
+        if _http_get_json is not None:
+            return _http_get_json(url, timeout=timeout), None, False
+        if http_get_json is not _ORIG_DB_HTTP_GET_JSON:
+            return http_get_json(url, timeout=timeout), None, False
+        return _ORIG_DB_HTTP_GET_JSON_CONDITIONAL(url, etag=req_etag, timeout=timeout, max_bytes=max_bytes)
+
+    try:
+        data, new_etag, not_mod = _invoke_fetch()
+        if not_mod:
+            if has_cached:
+                conn.execute(
+                    "UPDATE live_endpoint_cache SET fetched_at = ? WHERE cache_key = ?",
+                    (now, cache_key),
+                )
+                conn.commit()
+                return {
+                    "data": cached_data,
+                    "cached": True,
+                    "stale": False,
+                    "fetched_at": now,
+                    "etag": cached_etag,
+                    "status": "not_modified",
+                    "warning": None,
+                }
+            return {
+                "data": None,
+                "cached": False,
+                "stale": False,
+                "fetched_at": 0.0,
+                "etag": None,
+                "status": "error",
+                "warning": "cached payload missing for 304",
+            }
+        stored_data = transform(data) if transform is not None else data
+        serialized = json.dumps(stored_data, ensure_ascii=False)
+    except urllib.error.HTTPError as exc:
+        try:
+            err_str = str(exc)
+        finally:
+            exc.close()
+        if has_cached:
+            return {
+                "data": cached_data,
+                "cached": True,
+                "stale": True,
+                "fetched_at": cached_fetched_at,
+                "etag": cached_etag,
+                "status": "stale_fallback",
+                "warning": err_str,
+            }
+        return {
+            "data": None,
+            "cached": False,
+            "stale": False,
+            "fetched_at": 0.0,
+            "etag": None,
+            "status": "error",
+            "warning": err_str,
+        }
+    except (urllib.error.URLError, ValueError, OSError) as exc:
+        err_str = str(exc)
+        if has_cached:
+            return {
+                "data": cached_data,
+                "cached": True,
+                "stale": True,
+                "fetched_at": cached_fetched_at,
+                "etag": cached_etag,
+                "status": "stale_fallback",
+                "warning": err_str,
+            }
+        return {
+            "data": None,
+            "cached": False,
+            "stale": False,
+            "fetched_at": 0.0,
+            "etag": None,
+            "status": "error",
+            "warning": err_str,
+        }
+
+    stored_etag = str(new_etag) if new_etag else None
+    conn.execute(
+        """
+        INSERT INTO live_endpoint_cache (cache_key, etag, payload_json, fetched_at)
+        VALUES (?, ?, ?, ?)
+        ON CONFLICT(cache_key) DO UPDATE SET
+            etag = excluded.etag,
+            payload_json = excluded.payload_json,
+            fetched_at = excluded.fetched_at
+        """,
+        (cache_key, stored_etag, serialized, now),
+    )
+    conn.commit()
+    return {
+        "data": stored_data,
+        "cached": False,
+        "stale": False,
+        "fetched_at": now,
+        "etag": stored_etag,
+        "status": "fresh",
+        "warning": None,
+    }
+
+
+def _extract_graveyard_payload(doc: Any) -> dict[str, Any]:
+    if isinstance(doc, list):
+        return {"rows": doc}
+    if isinstance(doc, dict):
+        if isinstance(doc.get("items"), list):
+            return {"rows": doc["items"]}
+        if isinstance(doc.get("problems"), list):
+            return {"rows": doc["problems"]}
+        if isinstance(doc.get("graveyard"), (list, dict)):
+            return {"rows": doc["graveyard"]}
+        raise ValueError("invalid JSON object from /api/graveyard")
+    raise ValueError("invalid JSON payload from /api/graveyard")
+
+
 def refresh_graveyard(
     conn: sqlite3.Connection,
     *,
     base_url: str = DEFAULT_SITE,
     timeout: float = 15.0,
+    force_refresh: bool = False,
+    ttl_seconds: float = 60.0,
 ) -> dict[str, Any]:
-    """Fetch `/api/graveyard` best-effort and upsert sanitized counts into SQLite."""
+    """Fetch `/api/graveyard` best-effort (with ETag/TTL caching) and upsert sanitized counts into SQLite."""
     url = f"{base_url.rstrip('/')}/api/graveyard"
-    try:
-        doc = http_get_json(url, timeout=timeout)
-        if isinstance(doc, list):
-            rows: Any = doc
-        elif isinstance(doc, dict):
-            if isinstance(doc.get("items"), list):
-                rows = doc["items"]
-            elif isinstance(doc.get("problems"), list):
-                rows = doc["problems"]
-            elif isinstance(doc.get("graveyard"), (list, dict)):
-                rows = doc["graveyard"]
-            else:
-                raise ValueError("invalid JSON object from /api/graveyard")
-        else:
-            raise ValueError("invalid JSON payload from /api/graveyard")
+    res = cached_live_get_json(
+        conn,
+        f"graveyard:{url}",
+        url,
+        ttl_seconds=ttl_seconds,
+        force_refresh=force_refresh,
+        timeout=timeout,
+        transform=_extract_graveyard_payload,
+    )
+    if res["status"] == "error":
+        return {
+            "ok": False,
+            "graveyard_count": 0,
+            "graveyard_error": res["warning"],
+            "stale": False,
+            "fetched_at": 0.0,
+        }
+    if res["status"] == "stale_fallback":
+        existing_count = conn.execute("SELECT COUNT(*) FROM graveyard").fetchone()[0]
+        return {
+            "ok": False,
+            "graveyard_count": existing_count,
+            "graveyard_error": res["warning"],
+            "stale": True,
+            "fetched_at": res["fetched_at"],
+        }
+    payload = res["data"]
+    rows = payload.get("rows") if isinstance(payload, dict) else []
+    if res["status"] == "fresh":
         count = upsert_graveyard_rows(conn, rows, commit=True)
-        return {"ok": True, "graveyard_count": count}
-    except urllib.error.HTTPError as exc:
-        try:
-            err_msg = str(exc)
-        finally:
-            exc.close()
-        return {"ok": False, "graveyard_count": 0, "graveyard_error": err_msg}
-    except (urllib.error.URLError, ValueError, OSError) as exc:
-        return {"ok": False, "graveyard_count": 0, "graveyard_error": str(exc)}
+    else:
+        count = conn.execute("SELECT COUNT(*) FROM graveyard").fetchone()[0]
+        if count == 0 and rows:
+            count = upsert_graveyard_rows(conn, rows, commit=True)
+    return {
+        "ok": True,
+        "graveyard_count": count,
+        "cached": res["cached"],
+        "stale": False,
+        "fetched_at": res["fetched_at"],
+    }
 
 
 def get_graveyard_info(conn: sqlite3.Connection, problem_id: str) -> dict[str, Any] | None:
@@ -955,8 +1238,8 @@ def check_upstream_fc_prs(
     for raw_pid in problem_ids:
         if not isinstance(raw_pid, str):
             continue
-        pid = raw_pid.strip()
-        if pid and pid not in seen:
+        pid = validate_search_problem_id(raw_pid)
+        if pid not in seen:
             seen.add(pid)
             clean_ids.append(pid)
 
@@ -1203,6 +1486,8 @@ def refresh_fast(
                         "coalesced": True,
                         "db_path": str(db_path),
                         "refreshed_at": refreshed_at,
+                        "fetched_at": float(refreshed_at),
+                        "stale": False,
                         "live_problems": None,
                         "solved_marked": None,
                         "solved_total": None,
@@ -1217,6 +1502,14 @@ def refresh_fast(
         se_stats: dict[str, int] | None = None
         ledger_summary: dict[str, Any] | None = None
 
+        def _require_dict(endpoint: str):
+            def _tx(doc: Any) -> dict[str, Any]:
+                if not isinstance(doc, dict):
+                    raise ValueError(f"invalid JSON object from {endpoint}")
+                return doc
+
+            return _tx
+
         def _fetch_dict(endpoint: str) -> dict[str, Any] | None:
             try:
                 doc = http_get_json(f"{site}{endpoint}")
@@ -1229,18 +1522,58 @@ def refresh_fast(
                 errors[endpoint] = str(exc)
                 return None
 
-        map_doc = _fetch_dict("/api/map")
-        se_doc = _fetch_dict("/api/solved-elsewhere")
         ledger_doc = _fetch_dict("/api/ledger")
 
         gy_res: dict[str, Any] | None = None
+        stale_any = False
+        fetched_timestamps: list[float] = []
         with closing(connect(db_path)) as conn:
-            if map_doc is not None:
-                map_stats = apply_live_map(conn, map_doc, commit=True)
-            if se_doc is not None:
-                se_stats = apply_solved_elsewhere(conn, se_doc, commit=True)
+            map_res = cached_live_get_json(
+                conn,
+                f"map:{site}",
+                f"{site}/api/map",
+                ttl_seconds=float(ttl_seconds),
+                force_refresh=force,
+                transform=_require_dict("/api/map"),
+            )
+            if map_res["status"] in ("error", "stale_fallback") and map_res["warning"]:
+                errors["/api/map"] = map_res["warning"]
+            if map_res["stale"]:
+                stale_any = True
+            if map_res["fetched_at"]:
+                fetched_timestamps.append(float(map_res["fetched_at"]))
+            if isinstance(map_res["data"], dict):
+                map_stats = apply_live_map(conn, map_res["data"], commit=True)
+
+            se_res = cached_live_get_json(
+                conn,
+                f"solved-elsewhere:{site}",
+                f"{site}/api/solved-elsewhere",
+                ttl_seconds=float(ttl_seconds),
+                force_refresh=force,
+                transform=_require_dict("/api/solved-elsewhere"),
+            )
+            if se_res["status"] in ("error", "stale_fallback") and se_res["warning"]:
+                errors["/api/solved-elsewhere"] = se_res["warning"]
+            if se_res["stale"]:
+                stale_any = True
+            if se_res["fetched_at"]:
+                fetched_timestamps.append(float(se_res["fetched_at"]))
+            if isinstance(se_res["data"], dict):
+                se_stats = apply_solved_elsewhere(conn, se_res["data"], commit=True)
+
             if include_graveyard:
-                gy_res = refresh_graveyard(conn, base_url=site)
+                gy_res = refresh_graveyard(
+                    conn,
+                    base_url=site,
+                    force_refresh=force,
+                    ttl_seconds=float(ttl_seconds),
+                )
+                if gy_res.get("stale"):
+                    stale_any = True
+                if gy_res.get("fetched_at"):
+                    fetched_timestamps.append(float(gy_res["fetched_at"]))
+
             meta_rows = [("last_fast_refresh", str(now))]
             if not errors:
                 meta_rows.append(("last_live_refresh_ns", str(now_ns)))
@@ -1254,6 +1587,8 @@ def refresh_fast(
             "ok": not errors,
             "db_path": str(db_path),
             "refreshed_at": now,
+            "fetched_at": max(fetched_timestamps) if fetched_timestamps else float(now),
+            "stale": stale_any,
             "live_problems": map_stats["live_problems"] if map_stats is not None else None,
             "solved_marked": map_stats["solved_marked"] if map_stats is not None else None,
             "solved_total": map_stats["solved_total"] if map_stats is not None else None,
@@ -1300,6 +1635,7 @@ def sync_corpus(
 ) -> dict[str, Any]:
     """Incrementally sync public problem metadata + ETag-cached review flags into local SQLite."""
     site = site.rstrip("/")
+    repo = validate_repo(repo)
     page_size = max(1, min(int(page_size), 200))
     max_pages = max(0, int(max_pages))
     base_offset = max(0, int(offset))
@@ -1315,12 +1651,19 @@ def sync_corpus(
 
     with _sync_lock(db_path):
         now = int(time.time())
-        raw_stats = http_get_json(f"{site}/api/stats")
-        stats = raw_stats if isinstance(raw_stats, dict) else {}
         total_synced = 0
         pages_fetched = 0
 
         with closing(connect(db_path)) as conn:
+            stats_res = cached_live_get_json(
+                conn,
+                f"stats:{site}",
+                f"{site}/api/stats",
+                ttl_seconds=60.0,
+                transform=_slim_stats_payload,
+            )
+            raw_stats = stats_res.get("data")
+            stats = raw_stats if isinstance(raw_stats, dict) else {}
             if max_pages > 0:
                 first_offset, first_items, total_available = _fetch_page(base_offset)
                 if first_items:

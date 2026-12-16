@@ -30,6 +30,9 @@ DEFAULT_TEAM_DIR = Path(os.environ.get("LTS_TEAM_DIR", Path.home() / ".cache" / 
 DEFAULT_LEASE_SECONDS = 3600
 SAFE_ID_RE = re.compile(r"^[A-Za-z0-9_.-]+$")
 VALID_RATCHET_MODES = ("lean_proof", "lower_bound", "upper_bound", "interval_width")
+MAX_LEAN_CODE_CHARS = 131_072
+MAX_TEXT_FIELD_CHARS = 16_384
+MAX_AUTHOR_CHARS = 128
 
 # Mirrors Left to Solve's lib/snippet.ts and tools/lint.py forbidden Lean constructs (outside comments).
 FORBIDDEN_PATTERNS: list[tuple[str, re.Pattern[str]]] = [
@@ -488,6 +491,21 @@ def extract_lemma_header(code: str) -> tuple[str, str] | None:
     return name, sig
 
 
+def _header_check_errors(planned_statement: str, lemma_name: str, lean_code: str) -> list[str]:
+    """Fail-closed comparison of a Lean proof's header against the immutable planned statement."""
+    statement = (planned_statement or "").strip()
+    if not statement:
+        return ["missing_planned_statement"]
+    header = extract_lemma_header(lean_code)
+    if (
+        header is None
+        or header[0] != lemma_name
+        or _normalize_sig(header[1]) != _normalize_sig(statement)
+    ):
+        return ["header_mismatch"]
+    return []
+
+
 def lint_lean_snippet(code: str) -> list[str]:
     """Check a teammate's Lean lemma snippet against LTS snippet safety rules."""
     if not code or not code.strip():
@@ -706,6 +724,10 @@ def create_or_merge_plan(
 ) -> dict[str, Any]:
     """Create a multi-head team plan or merge new subgoal lemmas into an existing one."""
     problem_id = _validate_id(problem_id, "problem_id")
+    if not isinstance(author, str):
+        raise ValueError("invalid author: must be a string")
+    if len(author) > MAX_AUTHOR_CHARS:
+        raise ValueError(f"author exceeds maximum length ({MAX_AUTHOR_CHARS} chars)")
     author = author.strip() or "anonymous"
     parsed = parse_plan_text(plan_text) if plan_text else []
     incoming = list(lemmas or []) + parsed
@@ -719,8 +741,17 @@ def create_or_merge_plan(
         lane = str(raw_lane or "prove").strip().lower()
         if lane not in ("prove", "refute"):
             raise ValueError(f"invalid lane {raw_lane!r}: must be 'prove' or 'refute'")
+        raw_stmt = item.get("statement")
+        if raw_stmt is not None and not isinstance(raw_stmt, str):
+            raise ValueError(f"lemma {name!r} statement must be a string")
+        statement = (raw_stmt or "").strip()
+        if not statement:
+            raise ValueError(f"lemma {name!r} requires a non-empty statement")
+        if len(raw_stmt or "") > MAX_TEXT_FIELD_CHARS:
+            raise ValueError(f"lemma {name!r} statement exceeds maximum length ({MAX_TEXT_FIELD_CHARS} chars)")
         norm_item = dict(item)
         norm_item["lane"] = lane
+        norm_item["statement"] = statement
         validated_incoming.append((name, norm_item))
 
     with _plan_lock(problem_id, team_dir):
@@ -779,6 +810,10 @@ def claim_lemma(
 ) -> dict[str, Any]:
     problem_id = _validate_id(problem_id, "problem_id")
     lemma_name = _validate_id(lemma_name, "lemma_name")
+    if not isinstance(agent_id, str):
+        return {"ok": False, "error": "agent_id must be a string"}
+    if len(agent_id) > MAX_AUTHOR_CHARS:
+        return {"ok": False, "error": f"agent_id exceeds maximum length ({MAX_AUTHOR_CHARS} chars)"}
     agent_id = agent_id.strip()
     if not agent_id:
         return {"ok": False, "error": "problem_id, lemma_name, and agent_id must be non-empty"}
@@ -825,9 +860,17 @@ def post_result(
 ) -> dict[str, Any]:
     """Post either a verified `lemma` proof or a `dead_end` (failed angle / counterexample)."""
     problem_id = _validate_id(problem_id, "problem_id")
+    if not isinstance(author, str):
+        return {"ok": False, "error": "author must be a string"}
+    if len(author) > MAX_AUTHOR_CHARS:
+        return {"ok": False, "error": f"author exceeds maximum length ({MAX_AUTHOR_CHARS} chars)"}
     author = author.strip()
     if not author:
         return {"ok": False, "error": "problem_id and author must be non-empty"}
+    if isinstance(lean_code, str) and len(lean_code) > MAX_LEAN_CODE_CHARS:
+        return {"ok": False, "error": f"lean_code exceeds maximum length ({MAX_LEAN_CODE_CHARS} chars)"}
+    if isinstance(note, str) and len(note) > MAX_TEXT_FIELD_CHARS:
+        return {"ok": False, "error": f"note exceeds maximum length ({MAX_TEXT_FIELD_CHARS} chars)"}
     if kind not in ("dead_end", "lemma"):
         return {"ok": False, "error": "kind must be 'lemma' or 'dead_end'"}
     if claim_epoch is not None and (isinstance(claim_epoch, bool) or not isinstance(claim_epoch, int)):
@@ -890,6 +933,20 @@ def post_result(
                         "ok": False,
                         "error": f"lemma {lemma_name} currently claimed by {item['claimed_by']} until {item['lease_until']}",
                     }
+                header_errors = _header_check_errors(str(item.get("statement") or ""), lemma_name, lean_code)
+                if header_errors:
+                    return {
+                        "ok": False,
+                        "error": "Lean proof header does not match the planned lemma statement",
+                        "lint_errors": header_errors,
+                    }
+                verify_error = _run_verify_cmd(lean_code)
+                if verify_error is not None:
+                    return {
+                        "ok": False,
+                        "error": "Lean proof failed LTS_VERIFY_CMD verification",
+                        "verify_error": verify_error,
+                    }
                 item["status"] = "proved"
                 item["proved_by"] = author
                 item["proved_at"] = now
@@ -926,15 +983,23 @@ def _parse_inner_verdict(stdout: str) -> dict[str, Any] | None:
     return None
 
 
-def _run_verify_cmd(lean_code: str) -> str | None:
-    """Run optional `LTS_VERIFY_CMD` on a temporary `.lean` file; return error tail on failure, else None."""
-    raw_cmd = (os.environ.get("LTS_VERIFY_CMD") or "").strip()
+def run_verifier_detail(
+    env_var: str,
+    *,
+    target_path: Path | None = None,
+    content: str | None = None,
+    suffix: str = ".lean",
+    cwd: Path | None = None,
+    timeout: int = 120,
+) -> dict[str, Any] | None:
+    """Run optional external verifier command from `env_var` on target_path or a temp file; return None if unset."""
+    raw_cmd = (os.environ.get(env_var) or "").strip()
     if not raw_cmd:
         return None
     try:
         cmd_parts = shlex.split(raw_cmd)
     except ValueError as exc:
-        return f"invalid LTS_VERIFY_CMD: {exc}"
+        return {"configured": True, "passed": False, "error": f"invalid {env_var}: {exc}"}
     if not cmd_parts:
         return None
     tmp_path: str | None = None
@@ -943,28 +1008,34 @@ def _run_verify_cmd(lean_code: str) -> str | None:
     env["PYTHONIOENCODING"] = "utf-8"
     proc: subprocess.Popen[str] | None = None
     try:
-        with tempfile.NamedTemporaryFile(
-            mode="w",
-            encoding="utf-8",
-            suffix=".lean",
-            delete=False,
-        ) as fh:
-            tmp_path = fh.name
-            fh.write(lean_code)
-            fh.flush()
-            os.fsync(fh.fileno())
-        proc = subprocess.Popen(
-            cmd_parts + [tmp_path],
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-            text=True,
-            encoding="utf-8",
-            errors="replace",
-            env=env,
-            start_new_session=(os.name == "posix"),
-        )
+        if target_path is not None:
+            run_target = str(target_path)
+        else:
+            with tempfile.NamedTemporaryFile(
+                mode="w",
+                encoding="utf-8",
+                suffix=suffix,
+                delete=False,
+            ) as fh:
+                tmp_path = fh.name
+                fh.write(content or "")
+                fh.flush()
+                os.fsync(fh.fileno())
+            run_target = tmp_path
+        popen_kwargs: dict[str, Any] = {
+            "stdout": subprocess.PIPE,
+            "stderr": subprocess.PIPE,
+            "text": True,
+            "encoding": "utf-8",
+            "errors": "replace",
+            "env": env,
+            "start_new_session": (os.name == "posix"),
+        }
+        if cwd is not None:
+            popen_kwargs["cwd"] = str(cwd)
+        proc = subprocess.Popen(cmd_parts + [run_target], **popen_kwargs)
         try:
-            stdout, stderr = proc.communicate(timeout=120)
+            stdout, stderr = proc.communicate(timeout=timeout)
         except subprocess.TimeoutExpired:
             if os.name == "posix":
                 try:
@@ -984,25 +1055,45 @@ def _run_verify_cmd(lean_code: str) -> str | None:
                 proc.communicate(timeout=3)
             except (subprocess.TimeoutExpired, ValueError, OSError):
                 pass
-            return "LTS_VERIFY_CMD timed out after 120s"
+            return {
+                "configured": True,
+                "passed": False,
+                "timed_out": True,
+                "error": f"{env_var} timed out after {timeout}s",
+            }
 
         if proc.returncode != 0:
             tail = (stderr or "").strip() or (stdout or "").strip()
             if len(tail) > 1000:
                 tail = tail[-1000:]
-            return tail or f"verifier exited with code {proc.returncode}"
+            return {
+                "configured": True,
+                "passed": False,
+                "returncode": proc.returncode,
+                "error": tail or f"verifier exited with code {proc.returncode}",
+            }
 
         verdict = _parse_inner_verdict(stdout or "")
         if verdict is not None:
             stop_reason = verdict.get("stop_reason")
             if stop_reason is not None:
-                return f"inner_stop_reason:{stop_reason}"
+                return {
+                    "configured": True,
+                    "passed": False,
+                    "returncode": proc.returncode,
+                    "error": f"inner_stop_reason:{stop_reason}",
+                }
             inner_exit = verdict.get("exit_code")
             if inner_exit is not None and inner_exit != 0:
-                return f"inner_verdict_failed (exit_code={inner_exit})"
-        return None
+                return {
+                    "configured": True,
+                    "passed": False,
+                    "returncode": proc.returncode,
+                    "error": f"inner_verdict_failed (exit_code={inner_exit})",
+                }
+        return {"configured": True, "passed": True, "returncode": 0, "error": None}
     except OSError as exc:
-        return f"LTS_VERIFY_CMD failed to execute: {exc}"
+        return {"configured": True, "passed": False, "error": f"{env_var} failed to execute: {exc}"}
     finally:
         if proc is not None:
             for stream in (proc.stdout, proc.stderr):
@@ -1016,6 +1107,42 @@ def _run_verify_cmd(lean_code: str) -> str | None:
                 os.unlink(tmp_path)
             except OSError:
                 pass
+
+
+def _run_verifier_cmd(env_var: str, content: str, suffix: str) -> str | None:
+    """Run optional external verifier command from `env_var` on a temp file; return error tail on failure."""
+    res = run_verifier_detail(env_var, content=content, suffix=suffix)
+    if res is None or res.get("passed"):
+        return None
+    return str(res.get("error") or f"{env_var} failed")
+
+
+def _run_verify_cmd(lean_code: str) -> str | None:
+    """Run optional `LTS_VERIFY_CMD` on a temporary `.lean` file; return error tail on failure, else None."""
+    return _run_verifier_cmd("LTS_VERIFY_CMD", lean_code, ".lean")
+
+
+def _run_bound_verify_cmd(
+    *,
+    problem_id: str,
+    lemma_name: str,
+    mode: str,
+    bound_value: str,
+    witness: str,
+) -> str | None:
+    """Run optional `LTS_BOUND_VERIFY_CMD` on a temporary JSON bound payload; return error tail on failure."""
+    payload = {
+        "problem_id": problem_id,
+        "lemma_name": lemma_name,
+        "mode": mode,
+        "bound_value": bound_value,
+        "witness": witness,
+    }
+    return _run_verifier_cmd(
+        "LTS_BOUND_VERIFY_CMD",
+        json.dumps(payload, sort_keys=True, ensure_ascii=False) + "\n",
+        ".json",
+    )
 
 
 def record_ratchet(
@@ -1035,6 +1162,12 @@ def record_ratchet(
     """Autoresearch Ratchet: keep strict proof/bound progress, discard regressions, auto-promote verified 0-sorry proofs."""
     problem_id = _validate_id(problem_id, "problem_id")
     lemma_name = _validate_id(lemma_name, "lemma_name")
+    if isinstance(author, str) and len(author) > MAX_AUTHOR_CHARS:
+        return {"ok": False, "error": f"author exceeds maximum length ({MAX_AUTHOR_CHARS} chars)"}
+    if isinstance(hypothesis, str) and len(hypothesis) > MAX_TEXT_FIELD_CHARS:
+        return {"ok": False, "error": f"hypothesis exceeds maximum length ({MAX_TEXT_FIELD_CHARS} chars)"}
+    if isinstance(lean_code, str) and len(lean_code) > MAX_LEAN_CODE_CHARS:
+        return {"ok": False, "error": f"lean_code exceeds maximum length ({MAX_LEAN_CODE_CHARS} chars)"}
     author = (author or "").strip() or "anonymous"
     hypothesis = (hypothesis or "").strip() or "ratchet attempt"
     if claim_epoch is not None and (isinstance(claim_epoch, bool) or not isinstance(claim_epoch, int)):
@@ -1069,7 +1202,10 @@ def record_ratchet(
         if mode == "interval_width" and frac < 0:
             return {"ok": False, "error": "interval_width bound_value must be >= 0"}
         if not isinstance(witness, str) or not witness.strip():
-            return {"ok": False, "error": "witness (certificate hash or script path) is required for certified-computation modes"}
+            return {
+                "ok": False,
+                "error": "witness (certificate hash or script path) is required for bound ratchet modes",
+            }
         witness_clean = witness.strip()
         canonical_bound = str(frac)
         if sorry_count is not None:
@@ -1139,6 +1275,7 @@ def record_ratchet(
         decision = "keep" if is_better else "discard"
         lint_errors: list[str] = []
         verify_error: str | None = None
+        witness_verified = False
 
         if mode == "lean_proof" and cleaned_code:
             assert sorry_count is not None
@@ -1148,21 +1285,28 @@ def record_ratchet(
                 if sorry_count == 0
                 else [err for err in raw_lint if err != "forbidden construct: sorry"]
             )
-            if target.get("statement"):
-                header = extract_lemma_header(lean_code)
-                if (
-                    header is None
-                    or header[0] != target["name"]
-                    or _normalize_sig(header[1]) != _normalize_sig(target["statement"])
-                ):
-                    if "header_mismatch" not in lint_errors:
-                        lint_errors.append("header_mismatch")
+            for header_err in _header_check_errors(str(target.get("statement") or ""), target["name"], lean_code):
+                if header_err not in lint_errors:
+                    lint_errors.append(header_err)
             if lint_errors:
                 decision = "discard"
             elif decision == "keep" and sorry_count == 0:
                 verify_error = _run_verify_cmd(lean_code)
                 if verify_error is not None:
                     decision = "discard"
+        elif mode != "lean_proof" and decision == "keep":
+            assert canonical_bound is not None
+            verify_error = _run_bound_verify_cmd(
+                problem_id=problem_id,
+                lemma_name=lemma_name,
+                mode=mode,
+                bound_value=canonical_bound,
+                witness=witness_clean,
+            )
+            if verify_error is not None:
+                decision = "discard"
+            else:
+                witness_verified = bool((os.environ.get("LTS_BOUND_VERIFY_CMD") or "").strip())
 
         entry: dict[str, Any] = {
             "author": author,
@@ -1177,6 +1321,7 @@ def record_ratchet(
         else:
             entry["bound_value"] = canonical_bound
             entry["witness"] = witness_clean
+            entry["witness_verified"] = witness_verified
             if sorry_count is not None:
                 entry["sorry_count"] = sorry_count
         if lint_errors:
@@ -1203,6 +1348,8 @@ def record_ratchet(
                     "mode": mode,
                     "bound_value": canonical_bound,
                     "witness": witness_clean,
+                    "witness_verified": witness_verified,
+                    "certification_status": "witness_verified" if witness_verified else "reported_unverified",
                     "at": now,
                 }
 
@@ -1223,6 +1370,11 @@ def record_ratchet(
             "best_ratchet": target.get("best_ratchet"),
             "attempts": len(target["ratchet_log"]),
         }
+        if mode != "lean_proof":
+            out["witness_verified"] = witness_verified
+            out["certification_status"] = (
+                "witness_verified" if witness_verified else "reported_unverified"
+            )
         if lint_errors:
             out["lint_errors"] = lint_errors
         if verify_error is not None:
@@ -1357,6 +1509,8 @@ def render_markdown(plan: dict[str, Any]) -> str:
                 ratchet_suffix = f" [ratchet: {best.get('sorry_count', 0)} sorry, {best.get('prooflen_bytes', 0)}B]"
             else:
                 witness_info = f", witness: {best['witness']}" if best.get("witness") else ""
+                if best.get("witness") and best.get("witness_verified") is not True:
+                    witness_info += " (unverified)"
                 ratchet_suffix = f" [ratchet: {b_mode}={best.get('bound_value')}{witness_info}]"
         else:
             ratchet_suffix = ""

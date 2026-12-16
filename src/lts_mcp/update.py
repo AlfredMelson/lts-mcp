@@ -8,6 +8,7 @@ import os
 import sqlite3
 import subprocess
 import sys
+import tempfile
 import time
 import urllib.error
 from contextlib import closing
@@ -46,12 +47,27 @@ def _version_key(v: str) -> tuple[int, ...]:
     return tuple(parts)
 
 
+def locate_skills_dir() -> tuple[Path | None, str]:
+    """Locate the skills directory: repo-root skills/ for editable checkouts, else bundled _skills/."""
+    repo_skills = Path(__file__).resolve().parents[2] / "skills"
+    if repo_skills.is_dir() and any(p.is_file() for p in repo_skills.rglob("SKILL.md")):
+        return repo_skills, "repo"
+    bundled_skills = Path(__file__).resolve().parent / "_skills"
+    if bundled_skills.is_dir() and any(p.is_file() for p in bundled_skills.rglob("SKILL.md")):
+        return bundled_skills, "bundled"
+    return None, "missing"
+
+
 def compute_skills_tree_sha(skills_dir: Path | str | None = None) -> dict[str, Any]:
     """Deterministically SHA256-hash all SKILL.md files under skills/ and detect git edits."""
-    target_dir = Path(skills_dir) if skills_dir is not None else (Path(__file__).resolve().parents[2] / "skills")
+    if skills_dir is not None:
+        target_dir: Path | None = Path(skills_dir)
+        skills_source = "custom"
+    else:
+        target_dir, skills_source = locate_skills_dir()
     skills_sha: str | None = None
     skill_files = 0
-    if target_dir.is_dir():
+    if target_dir is not None and target_dir.is_dir():
         entries = sorted(
             ((p.relative_to(target_dir).as_posix(), p) for p in target_dir.rglob("SKILL.md") if p.is_file()),
             key=lambda item: item[0],
@@ -65,27 +81,132 @@ def compute_skills_tree_sha(skills_dir: Path | str | None = None) -> dict[str, A
             skills_sha = tree_hash.hexdigest()
 
     skills_dirty: bool | None = None
-    repo_root = target_dir.parent
-    if (repo_root / ".git").exists():
-        try:
-            proc = subprocess.run(
-                ["git", "status", "--porcelain", "--", str(target_dir)],
-                cwd=str(repo_root),
-                capture_output=True,
-                text=True,
-                check=False,
-                timeout=5,
-            )
-            if proc.returncode == 0:
-                skills_dirty = bool((proc.stdout or "").strip())
-        except (OSError, subprocess.SubprocessError):
-            skills_dirty = None
+    if target_dir is not None and skills_source in ("repo", "custom"):
+        repo_root = target_dir.parent
+        if (repo_root / ".git").exists():
+            try:
+                proc = subprocess.run(
+                    ["git", "status", "--porcelain", "--", str(target_dir)],
+                    cwd=str(repo_root),
+                    capture_output=True,
+                    text=True,
+                    check=False,
+                    timeout=5,
+                )
+                if proc.returncode == 0:
+                    skills_dirty = bool((proc.stdout or "").strip())
+            except (OSError, subprocess.SubprocessError):
+                skills_dirty = None
 
     return {
         "skills_sha": skills_sha,
         "skills_dirty": skills_dirty,
         "skill_files": skill_files,
+        "skills_source": skills_source,
     }
+
+
+def install_skills(dest_dir: Path | str, skills_dir: Path | str | None = None) -> dict[str, Any]:
+    """Safely and atomically copy all */SKILL.md files into dest_dir."""
+    try:
+        raw_dest = str(dest_dir)
+        if not raw_dest or not raw_dest.strip() or "\x00" in raw_dest:
+            raise ValueError("destination directory must be a non-empty valid path")
+
+        if skills_dir is not None:
+            src_dir: Path | None = Path(skills_dir)
+            skills_source = "custom"
+        else:
+            src_dir, skills_source = locate_skills_dir()
+
+        if src_dir is None or not src_dir.is_dir():
+            raise FileNotFoundError("no skills directory found (neither repo skills/ nor bundled _skills/)")
+
+        src_root = src_dir.resolve()
+        candidates: list[tuple[Path, Path]] = []
+        for entry in sorted(src_dir.glob("*/SKILL.md")):
+            if entry.is_symlink() or entry.parent.is_symlink():
+                raise ValueError(f"refusing symlink skill source: {entry}")
+            if not entry.is_file():
+                continue
+            rel = entry.relative_to(src_dir)
+            if (
+                rel.is_absolute()
+                or len(rel.parts) != 2
+                or rel.name != "SKILL.md"
+                or ".." in rel.parts
+                or rel.parts[0].startswith(".")
+            ):
+                raise ValueError(f"unsafe relative skill path: {rel}")
+            resolved_src = entry.resolve()
+            if not resolved_src.is_relative_to(src_root):
+                raise ValueError(f"source path escapes skills root: {entry}")
+            candidates.append((rel, resolved_src))
+
+        if not candidates:
+            raise FileNotFoundError(f"no */SKILL.md files found under {src_dir}")
+
+        dest_path = Path(raw_dest).expanduser()
+        if dest_path.is_symlink():
+            raise ValueError(f"refusing symlink destination directory: {dest_path}")
+        if dest_path.exists() and not dest_path.is_dir():
+            raise ValueError(f"destination exists and is not a directory: {dest_path}")
+
+        dest_path.mkdir(parents=True, exist_ok=True)
+        dest_root = dest_path.resolve()
+
+        # Pre-validate all destination paths before writing any file.
+        validated: list[tuple[Path, Path, Path, Path]] = []
+        for rel, resolved_src in candidates:
+            skill_subdir = dest_root / rel.parts[0]
+            if skill_subdir.is_symlink():
+                raise ValueError(f"refusing symlink skill subdirectory: {skill_subdir}")
+            if skill_subdir.exists() and not skill_subdir.is_dir():
+                raise ValueError(f"skill subdirectory exists and is not a directory: {skill_subdir}")
+            target = skill_subdir / rel.name
+            if target.is_symlink():
+                raise ValueError(f"refusing symlink target file: {target}")
+            if not target.resolve().is_relative_to(dest_root):
+                raise ValueError(f"destination path escapes target root: {target}")
+            validated.append((rel, resolved_src, skill_subdir, target))
+
+        installed: list[str] = []
+        for rel, resolved_src, skill_subdir, target in validated:
+            skill_subdir.mkdir(parents=True, exist_ok=True)
+            payload = resolved_src.read_bytes()
+            tmp_path: Path | None = None
+            try:
+                with tempfile.NamedTemporaryFile(
+                    mode="wb",
+                    dir=skill_subdir,
+                    prefix=".SKILL.",
+                    suffix=".tmp",
+                    delete=False,
+                ) as tf:
+                    tmp_path = Path(tf.name)
+                    tf.write(payload)
+                    tf.flush()
+                    os.fsync(tf.fileno())
+                os.replace(tmp_path, target)
+                tmp_path = None
+            finally:
+                if tmp_path is not None and tmp_path.exists():
+                    try:
+                        tmp_path.unlink()
+                    except OSError:
+                        pass
+            installed.append(rel.as_posix())
+
+        sha_info = compute_skills_tree_sha(src_dir)
+        return {
+            "ok": True,
+            "dest": str(dest_root),
+            "source": skills_source,
+            "installed": installed,
+            "skills_sha": sha_info["skills_sha"],
+        }
+    except (OSError, ValueError) as exc:
+        return {"ok": False, "error": str(exc)}
 
 
 def _persist_update_check(db_path: Path, result: dict[str, Any]) -> None:

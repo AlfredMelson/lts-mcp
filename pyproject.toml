@@ -1,18 +1,18 @@
 [build-system]
-requires = ["setuptools>=68"]
+requires = ["setuptools>=77"]
 build-backend = "setuptools.build_meta"
 
 [project]
 name = "lts-mcp"
-version = "0.1.4"
+version = "0.1.5"
 description = "Local-first SQLite research indexer, MCP server, and multi-agent Teamwork Mode for Left to Solve (lefttosolve.com)"
 readme = "README.md"
-license = {text = "Apache-2.0"}
+license = "Apache-2.0"
+license-files = ["LICENSE"]
 requires-python = ">=3.10"
 authors = [{name = "hawktalktech"}]
 keywords = ["mcp", "lean4", "mathematics", "left-to-solve", "ai-agents", "sqlite"]
 classifiers = [
-    "License :: OSI Approved :: Apache Software License",
     "Programming Language :: Python :: 3",
     "Programming Language :: Python :: 3.10",
     "Programming Language :: Python :: 3.11",
@@ -36,3 +36,6 @@ lts-index = "lts_mcp.db:cli_main"
 
 [tool.setuptools.packages.find]
 where = ["src"]
+
+[tool.setuptools.package-data]
+lts_mcp = ["_skills/*/SKILL.md"]
