@@ -5296,6 +5296,48 @@ The lemma below is prose, not a subgoal.
         self.assertIs(fresh_doc["github_token_configured"], False)
         self.assertFalse(missing_db.exists())
 
+    def test_proxy_env_parsing_no_proxy_and_connect_tunnel(self):
+        env = {
+            "HTTPS_PROXY": "http://user:p%40ss@proxy.local:3128",
+            "NO_PROXY": "localhost,.internal.example,lefttosolve.com:8443",
+        }
+        with mock.patch.dict(os.environ, env, clear=False):
+            for key in ("https_proxy", "ALL_PROXY", "all_proxy", "no_proxy"):
+                os.environ.pop(key, None)
+            proxy = db_mod._proxy_for("https", "lefttosolve.com", 443)
+            self.assertIsNotNone(proxy)
+            self.assertEqual(proxy[0], "proxy.local")
+            self.assertEqual(proxy[1], 3128)
+            self.assertTrue((proxy[2] or "").startswith("Basic "))
+            # NO_PROXY: suffix match and host:port match both bypass.
+            self.assertIsNone(db_mod._proxy_for("https", "api.internal.example", 443))
+            self.assertIsNone(db_mod._proxy_for("https", "lefttosolve.com", 8443))
+            self.assertIsNone(db_mod._proxy_for("https", "localhost", 443))
+
+        # Malformed proxy port must fail safely instead of raising ValueError.
+        with mock.patch.dict(os.environ, {"HTTPS_PROXY": "http://proxy.local:badport", "NO_PROXY": ""}, clear=False):
+            for key in ("https_proxy", "ALL_PROXY", "all_proxy", "no_proxy"):
+                os.environ.pop(key, None)
+            self.assertIsNone(db_mod._proxy_for("https", "lefttosolve.com", 443))
+
+        # https through a proxy must CONNECT-tunnel to the target, not TLS to the proxy.
+        fake_conn = mock.Mock()
+        fake_conn.sock = mock.Mock()
+        with mock.patch.object(db_mod.http.client, "HTTPSConnection", return_value=fake_conn) as ctor:
+            db_mod._get_pool_dict().clear()
+            conn = db_mod._get_or_create_conn(
+                ("https", "lefttosolve.com", 443, "proxy.local", 3128, "Basic abc"),
+                5.0,
+                ("proxy.local", 3128, "Basic abc"),
+            )
+            self.assertIs(conn, fake_conn)
+            ctor.assert_called_once()
+            self.assertEqual(ctor.call_args.args[0], "proxy.local")
+            fake_conn.set_tunnel.assert_called_once_with(
+                "lefttosolve.com", port=443, headers={"Proxy-Authorization": "Basic abc"}
+            )
+            db_mod._get_pool_dict().clear()
+
 
 def shlex_quote(s: str) -> str:
     import shlex

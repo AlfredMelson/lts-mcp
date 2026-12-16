@@ -129,6 +129,9 @@ Hard Math, Physics, and Biology problems rarely yield to a single one-shot promp
 
 ### What's New (Updates)
 
+- **`v0.1.6` (HTTPS Proxy & Sandbox Egress Support):**
+  - Pooled `http.client` transport now honors `HTTPS_PROXY` / `HTTP_PROXY` / `ALL_PROXY` (with optional Basic `Proxy-Authorization`) and `NO_PROXY` (`exact`, `.suffix`, `host:port`, `*`), using `CONNECT` tunneling for `https://` targets and absolute-URI form for `http://` targets so `lts-mcp` works cleanly inside sandboxed containers and corporate egress proxies.
+  - Pool key isolates proxy host, port, and credentials; malformed proxy ports fail safely.
 - **`v0.1.5` (Security Hardening, Live-Endpoint Cache & Agent Onboarding):**
   - **Teamwork & STEP 0 security hardening:** Enforced planned header equality + `LTS_VERIFY_CMD` parity in `lts_team_post_result(kind="lemma")`, rejected empty planned `statement` values (with fail-closed `missing_planned_statement` on legacy plans), emitted `step0_unverified_skipped` when live/PR checks are skipped, recorded honest bound provenance (`reported_unverified` unless `LTS_BOUND_VERIFY_CMD` verifies the witness), and tagged all **22/22** tools with `"untrusted_content": true` + BiDi sanitization.
   - **SQLite ETag/TTL live-endpoint cache:** Added `live_endpoint_cache` (schema v7) for `/api/stats` (slimming the 4.2 MB `solved` payload before storage), `/api/map`, `/api/solved-elsewhere`, and `/api/ledger` with conditional `ETag` / `304` revalidation and stale-cache fallback.
