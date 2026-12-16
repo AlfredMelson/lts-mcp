@@ -8,6 +8,7 @@ in milliseconds without cloning the multi-GB GitHub repository.
 from __future__ import annotations
 
 import argparse
+import base64
 try:
     import fcntl
 except ImportError:  # pragma: no cover - Windows fallback
@@ -102,7 +103,58 @@ def _attach_github_auth(url: str, headers: dict[str, str]) -> dict[str, str]:
     return out
 
 
-def _close_conn_dict(conns: dict[tuple[str, str, int], http.client.HTTPConnection]) -> None:
+def _no_proxy_match(host: str, port: int) -> bool:
+    raw = os.environ.get("NO_PROXY") or os.environ.get("no_proxy") or ""
+    host_l = host.lower()
+    for entry in raw.split(","):
+        entry = entry.strip().lower()
+        if not entry:
+            continue
+        if entry == "*":
+            return True
+        entry_host, sep, entry_port = entry.rpartition(":")
+        if sep and entry_port.isdigit():
+            if int(entry_port) != port:
+                continue
+            entry = entry_host
+        entry = entry.lstrip(".")
+        if host_l == entry or host_l.endswith("." + entry):
+            return True
+    return False
+
+
+def _proxy_for(scheme: str, host: str, port: int) -> tuple[str, int, str | None] | None:
+    """Return (proxy_host, proxy_port, Proxy-Authorization) from *_PROXY env, or None.
+
+    The pooled http.client transport bypasses urllib, so it must honor the
+    standard proxy environment itself; otherwise every fetch fails behind a
+    corporate/sandbox egress proxy (SSL WRONG_VERSION_NUMBER on direct TLS).
+    Only http:// proxies are supported (CONNECT tunnel for https targets).
+    """
+    if _no_proxy_match(host, port):
+        return None
+    raw = ""
+    for key in (f"{scheme.upper()}_PROXY", f"{scheme}_proxy", "ALL_PROXY", "all_proxy"):
+        raw = os.environ.get(key, "").strip()
+        if raw:
+            break
+    if not raw:
+        return None
+    if "://" not in raw:
+        raw = "http://" + raw
+    parsed = urllib.parse.urlsplit(raw)
+    if parsed.scheme.lower() != "http" or not parsed.hostname:
+        return None
+    auth = None
+    if parsed.username:
+        user = urllib.parse.unquote(parsed.username)
+        password = urllib.parse.unquote(parsed.password or "")
+        token = base64.b64encode(f"{user}:{password}".encode()).decode()
+        auth = f"Basic {token}"
+    return parsed.hostname, parsed.port or 3128, auth
+
+
+def _close_conn_dict(conns: dict[tuple, http.client.HTTPConnection]) -> None:
     for conn in list(conns.values()):
         try:
             conn.close()
@@ -113,11 +165,11 @@ def _close_conn_dict(conns: dict[tuple[str, str, int], http.client.HTTPConnectio
 
 class _ConnCache:
     def __init__(self) -> None:
-        self.conns: dict[tuple[str, str, int], http.client.HTTPConnection] = {}
+        self.conns: dict[tuple, http.client.HTTPConnection] = {}
         self._fin = weakref.finalize(self, _close_conn_dict, self.conns)
 
 
-def _get_pool_dict() -> dict[tuple[str, str, int], http.client.HTTPConnection]:
+def _get_pool_dict() -> dict[tuple, http.client.HTTPConnection]:
     cache = getattr(_conn_pool, "cache", None)
     if cache is None:
         cache = _ConnCache()
@@ -125,7 +177,7 @@ def _get_pool_dict() -> dict[tuple[str, str, int], http.client.HTTPConnection]:
     return cache.conns
 
 
-def _drop_conn(key: tuple[str, str, int]) -> None:
+def _drop_conn(key: tuple) -> None:
     pool = _get_pool_dict()
     conn = pool.pop(key, None)
     if conn is not None:
@@ -135,7 +187,7 @@ def _drop_conn(key: tuple[str, str, int]) -> None:
             pass
 
 
-def _get_or_create_conn(key: tuple[str, str, int], timeout: float) -> http.client.HTTPConnection:
+def _get_or_create_conn(key: tuple, timeout: float, proxy: tuple[str, int, str | None] | None = None) -> http.client.HTTPConnection:
     pool = _get_pool_dict()
     conn = pool.get(key)
     if conn is not None:
@@ -150,8 +202,18 @@ def _get_or_create_conn(key: tuple[str, str, int], timeout: float) -> http.clien
                 _drop_conn(key)
                 conn = None
     if conn is None:
-        scheme, host, port = key
-        if scheme == "https":
+        scheme, host, port = key[0], key[1], key[2]
+        if proxy is not None:
+            proxy_host, proxy_port, proxy_auth = proxy
+            if scheme == "https":
+                conn = http.client.HTTPSConnection(
+                    proxy_host, port=proxy_port, timeout=timeout, context=_SSL_CONTEXT
+                )
+                tunnel_headers = {"Proxy-Authorization": proxy_auth} if proxy_auth else {}
+                conn.set_tunnel(host, port=port, headers=tunnel_headers)
+            else:
+                conn = http.client.HTTPConnection(proxy_host, port=proxy_port, timeout=timeout)
+        elif scheme == "https":
             conn = http.client.HTTPSConnection(host, port=port, timeout=timeout, context=_SSL_CONTEXT)
         else:
             conn = http.client.HTTPConnection(host, port=port, timeout=timeout)
@@ -187,12 +249,18 @@ def _pooled_get(
             path = f"{path}?{parsed.query}"
         req_headers = _attach_github_auth(current_url, base_headers)
         req_headers["Connection"] = "keep-alive"
-        key = (scheme, host, port)
+        proxy = _proxy_for(scheme, host, port)
+        if proxy is not None and scheme == "http":
+            # Plain-http targets go through the proxy in absolute-URI form.
+            path = current_url
+            if proxy[2]:
+                req_headers["Proxy-Authorization"] = proxy[2]
+        key = (scheme, host, port, proxy[0] if proxy else "", proxy[1] if proxy else 0)
 
         resp: http.client.HTTPResponse | None = None
         for attempt in range(2):
             try:
-                conn = _get_or_create_conn(key, timeout)
+                conn = _get_or_create_conn(key, timeout, proxy)
                 conn.request("GET", path, headers=req_headers)
                 resp = conn.getresponse()
                 break
