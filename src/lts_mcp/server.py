@@ -212,7 +212,7 @@ TOOLS: list[dict[str, Any]] = [
     },
     {
         "name": "lts_problem_state",
-        "description": "Get ground-truth state of a specific problem ID (local index + live site lookup + active team plan). Set include_skeleton=true when ready to prove to fetch Lean skeletons without cloning Git." + _UNTRUSTED_HINT,
+        "description": "Look up problem state from the local index, live site, and active team plan. This does not check competing PRs and cannot establish that it is safe to claim. Pair with lts_check_competing_prs or use lts_triage_batch before working. Set include_skeleton=true to fetch Lean skeletons without cloning Git." + _UNTRUSTED_HINT,
         "annotations": _annot(read_only=True, idempotent=True, open_world=True),
         "inputSchema": {
             "type": "object",
@@ -1744,6 +1744,11 @@ def _handle_tool_inner(
             ),
             "safe_to_attempt": recommend_work,
             "claimable": recommend_work,
+            "competing_prs_checked": False,
+            "claimability_note": (
+                "Problem-state checks only. Before claiming, confirm lts_check_competing_prs "
+                "returns verified=true and no competing PRs, or use lts_triage_batch."
+            ),
             "blocked_reasons": blocked_reasons,
             "solved_elsewhere": reported_elsewhere,
             "solved_elsewhere_url": solved_elsewhere_url or (local.get("solved_elsewhere_url") if local else "") or None,

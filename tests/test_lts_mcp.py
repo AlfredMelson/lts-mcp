@@ -2554,6 +2554,33 @@ The lemma below is prose, not a subgoal.
         )
         self.assertFalse(p_all["safe_to_attempt"])
 
+    def test_problem_lookup_explicitly_leaves_competing_pr_check_to_step_zero(self):
+        pid = "Erdos.101"
+        calls = []
+
+        def fetch(url, **kwargs):
+            calls.append(url)
+            if "/api/problems/" in url:
+                return {"id": pid, "kind": "open", "solved": False, "claimed": False}
+            raise urllib.error.HTTPError(url, 429, "Too Many Requests", {}, None)
+
+        with closing(connect(self.db_path)) as conn:
+            upsert_problems(conn, [{"id": pid, "title": "Synthetic open problem", "kind": "open"}])
+            conn.execute("INSERT INTO meta(key, value) VALUES('last_sync', ?)", (str(int(time.time())),))
+            conn.commit()
+        with mock.patch.object(server_mod, "http_get_json", side_effect=fetch):
+            args = {"db_path": self.db_path, "team_dir": self.team_dir}
+            state = server_mod.handle_tool("lts_problem_state", {"problem_id": pid}, **args)
+            self.assertEqual(len(calls), 1)
+            self.assertIn("/api/problems/", calls[0])
+            self.assertTrue(state["claimable"])  # Existing site-state semantics are preserved.
+            self.assertIs(state.get("competing_prs_checked"), False)
+            self.assertIn("verified=true", state["claimability_note"])
+            triage = server_mod.handle_tool("lts_triage_batch", {"problem_ids": [pid], "verify_live": True}, **args)
+            self.assertFalse(triage["pr_check_ok"])
+            self.assertFalse(triage["items"][0]["claimable"])
+            self.assertIn("step0_unverified_rate_limited", triage["items"][0]["blocked_reasons"])
+
     def test_triage_batch_local_flags_combined_pr_query_and_validation(self):
         with closing(connect(self.db_path)) as conn:
             upsert_problems(
