@@ -463,7 +463,7 @@ TOOLS: list[dict[str, Any]] = [
     },
     {
         "name": "lts_prior_art_check",
-        "description": "Prior-art collision check BEFORE claiming work: is this problem already solved/formalized elsewhere? Tier-1 local mirrors (erdosproblems status, LTS solved-elsewhere/open_review, formal-conjectures solved tags, Conjectures.io/Palomar drop-ins) joined by source_id, BM25 over mirror text, optional live delta (MathOverflow/Math.SE answers+comments, arXiv, OpenAlex). Returns collision none|possible|confirmed + formalization_still_useful. Advisory only." + _UNTRUSTED_HINT,
+        "description": "Prior-art collision check BEFORE claiming work: is this problem already solved/formalized elsewhere? Tier-1 local mirrors (erdosproblems status, LTS solved-elsewhere/open_review, formal-conjectures solved tags, Conjectures.io/Palomar drop-ins) joined by source_id, BM25 over mirror text, optional live delta (MathOverflow/Math.SE answers+comments, arXiv, OpenAlex). Returns collision unknown|none|possible|confirmed + formalization_still_useful. Advisory only." + _UNTRUSTED_HINT,
         "annotations": _annot(read_only=True, idempotent=True, open_world=True),
         "inputSchema": {
             "type": "object",
@@ -1502,11 +1502,11 @@ def _handle_tool_inner(
         if not index_fresh:
             if out["last_sync"] is None:
                 warnings_list.append(
-                    "index_stale: local corpus has no last_sync timestamp; run lts_sync"
+                    "index_stale: local corpus has no last_sync timestamp; run lts-index"
                 )
             else:
                 warnings_list.append(
-                    f"index_stale: last_sync is {sync_age_seconds}s old (max {max_index_age}s); run lts_sync"
+                    f"index_stale: last_sync is {sync_age_seconds}s old (max {max_index_age}s); run lts-index"
                 )
         try:
             pa_status = mirror_status()
@@ -1515,7 +1515,7 @@ def _handle_tool_inner(
         out["prior_art"] = pa_status
         if pa_status.get("stale"):
             warnings_list.append(
-                "prior_art_stale: prior-art mirrors are missing or stale; run lts_prior_art_refresh or lts_sync(refresh_prior_art=true)"
+                "prior_art_stale: prior-art mirrors are missing or stale; use the ops profile to run lts_prior_art_refresh"
             )
         verifiers = {
             env_key: bool(os.environ.get(env_key, "").strip())
@@ -2029,12 +2029,12 @@ def _handle_tool_inner(
         if index_last_sync is None:
             index_age_seconds: int | None = None
             index_stale = True
-            index_warning = "local corpus has no last_sync timestamp; run lts_sync before claiming"
+            index_warning = "local corpus has no last_sync timestamp; run lts-index before claiming"
         else:
             index_age_seconds = max(0, now_ts - index_last_sync)
             index_stale = index_age_seconds > max_index_age
             index_warning = (
-                f"local corpus last_sync is {index_age_seconds}s old (max {max_index_age}s); run lts_sync or pass verify_live=true"
+                f"local corpus last_sync is {index_age_seconds}s old (max {max_index_age}s); run lts-index or pass verify_live=true"
                 if index_stale
                 else None
             )
@@ -2850,6 +2850,8 @@ def run_doctor(role: str = "full", db_path: Path | None = None) -> dict[str, Any
 
     warnings: list[str] = []
     schema_ok = True
+    if not db_exists:
+        warnings.append("index_missing: run lts-index with the same LTS_DB to seed the local corpus")
     if db_exists:
         if schema_version is None:
             schema_ok = False

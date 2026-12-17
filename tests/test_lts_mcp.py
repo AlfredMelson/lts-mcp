@@ -5844,6 +5844,15 @@ The lemma below is prose, not a subgoal.
         self.assertIn("LTS_VERIFY_CMD", instructions)
         self.assertIn("claim_epoch", instructions)
 
+    def test_reviewer_diagnostics_explain_missing_index_and_mirrors(self):
+        doctor = server_mod.run_doctor(role="reviewer", db_path=self.db_path)
+        self.assertTrue(any("lts-index" in message for message in doctor["warnings"]))
+        with mock.patch.object(server_mod, "mirror_status", return_value={"stale": True}):
+            result = server_mod.handle_tool("lts_status", {"live": False}, db_path=self.db_path)
+        warnings = result["warnings"]
+        self.assertTrue(any("lts-index" in message for message in warnings))
+        self.assertTrue(any("ops profile" in message for message in warnings))
+
     def test_cli_doctor_diagnostics_and_token_redaction(self):
         # Touch DB so schema_version and db_size_bytes are populated
         with closing(connect(self.db_path)) as conn:
