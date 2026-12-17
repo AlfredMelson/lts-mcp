@@ -98,6 +98,20 @@ index. Missing prior-art mirrors can be refreshed from the `ops` role. An
 offline prior-art check without cached records reports `unknown`, not a clean
 result.
 
+
+### Browse local results beyond the first page
+
+`lts_find_problems` returns a `next_cursor` when `has_more` is true. Pass it back
+as `cursor` with the same query and filters; you can change the page size and
+`compact` setting. The order stays lowest difficulty first, then problem ID,
+with unscored problems last. `total_matched` counts the whole filtered search,
+not just the remaining rows. The cursor does not pin an index snapshot across
+calls: after a sync or live refresh, restart the search if you need a fresh
+view. Each page and its count use the same local snapshot.
+
+Set `compact: true` to omit excerpts while screening candidates. Defaults and
+the existing Step 0 claim checks are unchanged.
+
 ### Real Lean 4 Kernel Verification
 
 `lts-mcp` ships a checked-in Lean kernel verifier wrapper (`lts-lean-verify` / `python3 -m lts_mcp.verifier`) pinned to the Lean toolchain in `lean-toolchain` (`leanprover/lean4:v4.33.1`). Install it with:

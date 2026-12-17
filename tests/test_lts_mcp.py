@@ -2146,6 +2146,74 @@ The lemma below is prose, not a subgoal.
         self.assertEqual(p_fts["total_matched"], 5)
         self.assertTrue(p_fts["has_more"])
 
+    def test_lts_find_problems_follows_cursor_across_ties_and_unscored_rows(self):
+        inputs = [("Open.D", None), ("Open.C", None), ("Open.B", 1), ("Open.A", 1), ("Open.E", 3)]
+        with closing(connect(self.db_path)) as conn:
+            upsert_problems(conn, [
+                {"id": pid, "kind": "open", "difficulty": difficulty, "title": f"Prime gap {pid}",
+                 "excerpt": "Prime gap ≠ zero"}
+                for pid, difficulty in inputs
+            ] + [{"id": "Open.Unrelated", "kind": "open", "title": "Graph coloring", "difficulty": 1}])
+
+        def search(**arguments):
+            reply = dispatch_rpc(
+                {"jsonrpc": "2.0", "id": 1, "method": "tools/call",
+                 "params": {"name": "lts_find_problems", "arguments": arguments}},
+                self.db_path, self.team_dir,
+            )["result"]
+            self.assertFalse(reply.get("isError", False), reply)
+            return json.loads(reply["content"][0]["text"])
+
+        for query in ("Prime gap", "≠"):
+            with self.subTest(query=query):
+                first = search(query=query, limit=1)
+                self.assertEqual([item["id"] for item in first["items"]], ["Open.A"])
+                self.assertIn("excerpt", first["items"][0])
+                self.assertTrue(first["has_more"])
+                second = search(query=query, cursor=first["next_cursor"], limit=3, compact=True)
+                self.assertEqual([item["id"] for item in second["items"]], ["Open.B", "Open.E", "Open.C"])
+                self.assertNotIn("excerpt", second["items"][0])
+                self.assertIn("difficulty", second["items"][0])
+                self.assertTrue(second["has_more"])
+                final = search(query=query, cursor=second["next_cursor"], limit=3)
+                self.assertEqual([item["id"] for item in final["items"]], ["Open.D"])
+                self.assertFalse(final["has_more"])
+                self.assertNotIn("next_cursor", final)
+                self.assertEqual([page["total_matched"] for page in (first, second, final)], [5, 5, 5])
+                self.assertTrue(final["untrusted_content"])
+
+    def test_lts_find_problems_rejects_wrong_cursor_and_survives_deleted_anchor(self):
+        with closing(connect(self.db_path)) as conn:
+            upsert_problems(conn, [
+                {"id": "Open.A", "kind": "open", "title": "Prime gap", "difficulty": 1},
+                {"id": "Open.B", "kind": "open", "title": "Prime gap", "difficulty": 2},
+            ])
+
+        def call(**arguments):
+            return dispatch_rpc(
+                {"jsonrpc": "2.0", "id": 1, "method": "tools/call",
+                 "params": {"name": "lts_find_problems", "arguments": arguments}},
+                self.db_path, self.team_dir,
+            )["result"]
+
+        first = json.loads(call(limit=1)["content"][0]["text"])
+        cursor = first["next_cursor"]
+        wrong = call(cursor=cursor, source="changed filter")
+        self.assertTrue(wrong["isError"])
+        self.assertIn("does not match", wrong["content"][0]["text"])
+        for invalid in ("not base64!", "e30=", "A" * 8193, 4):
+            with self.subTest(cursor_type=type(invalid).__name__):
+                self.assertTrue(call(cursor=invalid)["isError"])
+
+        with closing(connect(self.db_path)) as conn:
+            conn.execute("DELETE FROM problems WHERE id = ?", ("Open.A",))
+            conn.commit()
+        next_page = json.loads(call(cursor=cursor)["content"][0]["text"])
+        self.assertEqual([item["id"] for item in next_page["items"]], ["Open.B"])
+        self.assertEqual(next_page["total_matched"], 1)
+        self.assertFalse(next_page["has_more"])
+
+
     def test_lts_wiki_unlocks_state_all(self):
         tools_by_name = {t["name"]: t for t in TOOLS}
         state_schema = tools_by_name["lts_wiki_unlocks"]["inputSchema"]["properties"]["state"]
