@@ -1319,6 +1319,73 @@ The lemma below is prose, not a subgoal.
         with closing(connect(self.db_path)) as conn:
             self.assertTrue(get_problem(conn, "P.2")["solved_elsewhere"])
 
+    def test_fast_refresh_preserves_last_good_state_on_incomplete_feeds(self):
+        with closing(connect(self.db_path)) as conn:
+            upsert_problems(conn, [{"id": "P.1", "title": "In progress", "kind": "open"}])
+
+        feeds = {
+            "map": {"live": {"P.1": 2}, "solved": []},
+            "solved-elsewhere": {"reports": {"P.1": {"url": "https://example.org/paper"}}},
+            "ledger": {"count": 1},
+        }
+        seen = []
+
+        def fetch(url, etag=None, **kwargs):
+            endpoint = url.rsplit("/", 1)[-1]
+            seen.append((endpoint, etag))
+            return feeds[endpoint], '"fixture-v1"', False
+
+        def refresh():
+            seen.clear()
+            with mock.patch.object(db_mod, "http_get_json_conditional", side_effect=fetch), mock.patch.object(
+                db_mod, "http_get_json", side_effect=lambda url: fetch(url)[0]
+            ):
+                result = refresh_fast(db_path=self.db_path, force=True)
+            self.assertCountEqual([endpoint for endpoint, _ in seen], feeds)
+            return result
+
+        def persisted():
+            with closing(connect(self.db_path)) as conn:
+                row = get_problem(conn, "P.1")
+                timestamp = conn.execute(
+                    "SELECT value FROM meta WHERE key = 'last_live_refresh_ns'"
+                ).fetchone()[0]
+                cache = [tuple(row) for row in conn.execute(
+                    "SELECT cache_key, etag, payload_json, fetched_at FROM live_endpoint_cache ORDER BY cache_key"
+                )]
+                return row["live_agents"], row["solved_elsewhere"], timestamp, cache
+
+        self.assertTrue(refresh()["ok"])
+        self.assertEqual(persisted()[:2], (2, True))
+        last_good = persisted()
+        for bad_map, bad_reports in [
+            ({}, {"count": 0}),
+            ({"live": [], "solved": []}, {"reports": []}),
+            ({"live": {}, "solved": None}, None),
+        ]:
+            with self.subTest(map=bad_map, reports=bad_reports):
+                feeds.update({"map": bad_map, "solved-elsewhere": bad_reports})
+                result = refresh()
+                self.assertEqual(persisted(), last_good)
+                self.assertFalse(result["ok"])
+                self.assertTrue(result["stale"])
+                self.assertEqual(set(result["errors"]), {"/api/map", "/api/solved-elsewhere"})
+
+        # A cache produced by an older client may already contain an incomplete feed.
+        with closing(connect(self.db_path)) as conn:
+            conn.execute(
+                "UPDATE live_endpoint_cache SET payload_json = '{}' WHERE cache_key LIKE 'map:%'"
+            )
+            conn.commit()
+        result = refresh()
+        self.assertIn(("map", None), seen)
+        self.assertIsNone(result["live_problems"])
+        self.assertEqual(persisted()[:2], (2, True))
+
+        feeds.update({"map": {"live": {}, "solved": []}, "solved-elsewhere": {"reports": {}}})
+        self.assertTrue(refresh()["ok"])
+        self.assertEqual(persisted()[:2], (0, False))
+
     def test_lts_status_live_ledger_and_sync_fast_refresh(self):
         def fake_status_get(url: str, timeout: float = 10.0):
             if url.endswith("/api/stats"):
