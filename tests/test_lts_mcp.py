@@ -3895,6 +3895,25 @@ The lemma below is prose, not a subgoal.
         self.assertIn("theorem main (h1 : H1) (h2 : H2) : H1 ∧ H2 := ⟨h1, h2⟩", red)
         self.assertNotIn("sorry", red)
 
+    def test_preflight_checklist_does_not_pass_without_proof_source(self):
+        def preflight(**args):
+            return server_mod.handle_tool("lts_submit_preflight", {"problem_id": "Fictional.123", **args}, db_path=self.db_path)
+
+        blank = self.db_path.parent / "blank.lean"
+        blank.write_text("   \n", encoding="utf-8")
+        with mock.patch.dict(os.environ, {"LTS_REQUIRE_VERIFIER": "0", "LTS_VERIFY_CMD": "", "LTS_OMA_LINT_CMD": "", "LTS_BUNDLE_CHECK_CMD": ""}):
+            for args in ({}, {"lean_code": " \n"}, {"mode": "comparator", "file_path": str(blank)}):
+                with self.subTest(args=args):
+                    result = preflight(**args)
+                    self.assertFalse(result["ready"])
+                    self.assertFalse(result["passed"])
+                    self.assertIn("source_not_provided", result["errors"][0])
+                    self.assertTrue(result["checklist"])
+            valid = preflight(lean_code="theorem pilot : 1 = 1 := rfl")
+            self.assertTrue(valid["passed"])
+            self.assertEqual(valid["scope"], "local_preflight")
+            self.assertTrue(any("competing PR" in step for step in valid["checklist"]))
+
     def test_pass2_dual_mode_preflight_zero_clone_and_comparator(self):
         # 1. Zero-clone OMA mode: no repo_dir, detects policy lint, imports, bloat, @Upstream.decl
         bad_lean = (

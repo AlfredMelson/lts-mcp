@@ -111,6 +111,12 @@ lts-mcp --doctor                     # probes the verifier with a trivial theore
 
 The wrapper runs `lean --json` (or `lake env lean --json` inside `LTS_LEAN_PROJECT` or the nearest Lake project) on the candidate `.lean` file, rejects compiler errors and any `sorry`/`admit` warning, appends `#print axioms` for every non-private `theorem`/`lemma`, and accepts only Lean's standard axioms (`propext`, `Classical.choice`, `Quot.sound`). Unsupported declaration syntax fails closed. With `LTS_REQUIRE_VERIFIER=1`, missing `LTS_VERIFY_CMD` blocks `lts_team_ratchet`/`lts_team_post_result` Lean promotion and fails `lts_submit_preflight` and `lts_doctor`; missing `LTS_BOUND_VERIFY_CMD` discards bound ratchets. Standalone mode supports core Lean (Mathlib's `lemma` command is rewritten to `theorem`); set `LTS_LEAN_PROJECT` or place the file inside a Lake project to resolve Mathlib imports.
 
+**Submission preflight is local:** `lts_submit_preflight` can show the
+handoff checklist without a proof, but does not pass or report readiness
+until it has non-empty Lean source to check. A local pass covers only the
+checks performed in that call; it does not clear a claim, check competing
+PRs, or replace the official verification and submission workflow.
+
 **Contributors (editable install from source):**
 
 ```bash
