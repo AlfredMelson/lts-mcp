@@ -1508,6 +1508,24 @@ def _handle_tool_inner(
                 warnings_list.append(
                     f"index_stale: last_sync is {sync_age_seconds}s old (max {max_index_age}s); run lts-index"
                 )
+        def review_timestamp(key: str) -> int | None:
+            try:
+                value = int(meta.get(key, "0"))
+            except (TypeError, ValueError):
+                return None
+            return value if value > 0 else None
+
+        review_attempt = review_timestamp("review_sync_last_attempt")
+        review_success = review_timestamp("review_sync_last_success")
+        if review_success is not None:
+            review_status = (
+                "current"
+                if meta.get("review_sync_last_attempt_ok") == "1"
+                and max(0, int(time.time()) - review_success) <= max_index_age
+                else "last_known"
+            )
+        else:
+            review_status = "unavailable" if review_attempt is not None else "unknown"
         try:
             pa_status = mirror_status()
         except (OSError, ValueError) as exc:
@@ -1559,6 +1577,11 @@ def _handle_tool_inner(
                 "age_seconds": sync_age_seconds,
                 "max_age_seconds": max_index_age,
                 "fresh": index_fresh,
+            },
+            "review_data": {
+                "status": review_status,
+                "last_attempt": review_attempt,
+                "last_successful_sync": review_success,
             },
             "prior_art_stale": bool(pa_status.get("stale")),
             "verifiers": verifiers,

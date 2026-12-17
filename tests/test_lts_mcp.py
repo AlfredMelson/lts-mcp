@@ -407,6 +407,34 @@ class LtsMcpTests(unittest.TestCase):
                 self.assertTrue(get_problem(conn, "P.2")["flagged"])
                 self.assertTrue(get_problem(conn, "P.3")["known"])
 
+    def test_status_distinguishes_review_coverage_from_a_fresh_problem_index(self):
+        def step(now, responses, expected, last_success, *, include_reviews=True):
+            with mock.patch.object(db_mod, "cached_live_get_json", return_value={"data": {}}), mock.patch.object(
+                db_mod, "http_get_json", return_value={"items": [{"id": "P.1", "title": "One"}], "total": 1}
+            ), mock.patch.object(db_mod, "http_get_json_conditional", side_effect=responses), mock.patch.object(
+                db_mod.time, "time", return_value=now
+            ):
+                sync_corpus(db_path=self.db_path, max_pages=1, include_reviews=include_reviews)
+                health = server_mod.handle_tool("lts_status", {"live": False}, db_path=self.db_path)["health"]
+                self.assertTrue(health["index"]["fresh"])
+                reviews = health.get("review_data")
+                self.assertIsNotNone(reviews)
+                self.assertEqual(reviews["status"], expected)
+                self.assertEqual(reviews["last_successful_sync"], last_success)
+
+        def limited():
+            return urllib.error.HTTPError("https://example.test/reviews", 429, "Too Many Requests", {}, None)
+
+        step(100, [], "unknown", None, include_reviews=False)
+        step(200, [limited(), limited()], "unavailable", None)
+        step(300, [({"flagged": {"P.1": {}}}, "a", False), ({}, "b", False)], "current", 300)
+        step(400, [(None, "a", True), limited()], "last_known", 300)
+        with closing(connect(self.db_path)) as conn:
+            self.assertTrue(get_problem(conn, "P.1")["flagged"])
+        step(500, [], "last_known", 300, include_reviews=False)
+        step(600, [(None, "a", True), (None, "b", True)], "current", 600)
+        step(23000, [], "last_known", 600, include_reviews=False)
+
     def test_malformed_problem_page_preserves_last_successful_sync(self):
         for response in ({"total": 2}, {"items": {}, "total": 2}):
             with self.subTest(response=response), mock.patch.object(
