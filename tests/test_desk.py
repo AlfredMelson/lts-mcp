@@ -13,7 +13,7 @@ from unittest.mock import patch
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 
 from lts_mcp.desk import Desk  # noqa: E402
-from lts_mcp.server import dispatch_rpc, resolve_role_tools  # noqa: E402
+from lts_mcp.server import dispatch_rpc, handle_tool, resolve_role_tools  # noqa: E402
 
 
 class FakeDesk(Desk):
@@ -167,3 +167,23 @@ class DeskTests(unittest.TestCase):
         with patch("lts_mcp.server.Desk.from_env", return_value=self.desk):
             reply = dispatch_rpc(req, role="solver,desk")
         self.assertIn('"next_action":"screen_then_claim"', reply["result"]["content"][0]["text"])
+
+    def test_handle_tool_sanitizes_bidi_in_desk_output(self):
+        self.desk._save({
+            "active": None,
+            "proofs": {
+                "Open.A": {
+                    "path": "proofs/Open.A.lean",
+                    "blob": "a" * 40,
+                    "started_at": 1,
+                    "stage": "unconfirmed",
+                    "note": "bad\u202etext",
+                }
+            },
+            "hold": None,
+        })
+        with patch("lts_mcp.server.Desk.from_env", return_value=self.desk):
+            res = handle_tool("lts_desk_cycle", {"action": "status"})
+        self.assertTrue(res["untrusted_content"])
+        self.assertEqual(res["submissions"]["Open.A"]["note"], "badtext")
+        self.assertNotIn("\u202e", repr(res))

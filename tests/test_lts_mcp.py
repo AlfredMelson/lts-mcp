@@ -5431,9 +5431,9 @@ The lemma below is prose, not a subgoal.
         self.assertIn(("graveyard", '"g1"'), live_etags)
 
     def test_trust_boundary_annotations_untrusted_all_22_and_skeleton_cap(self):
-        # All 22/22 tools emit untrusted_content=True and carry _UNTRUSTED_HINT
+        # All tools emit untrusted_content=True and carry _UNTRUSTED_HINT
         self.assertEqual(len(TOOLS), 27)
-        self.assertEqual(server_mod._UNTRUSTED_OUTPUT_TOOLS, {t["name"] for t in TOOLS})
+        self.assertEqual(server_mod._UNTRUSTED_OUTPUT_TOOLS, server_mod.ALL_TOOL_NAMES)
 
         tools_by_name = {t["name"]: t for t in TOOLS}
         self.assertFalse(tools_by_name["lts_team_create_plan"]["annotations"]["idempotentHint"])

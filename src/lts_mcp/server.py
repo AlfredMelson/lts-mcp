@@ -131,6 +131,7 @@ _UNTRUSTED_OUTPUT_TOOLS = frozenset(
         "lts_negative_space",
         "lts_prior_art_check",
         "lts_prior_art_refresh",
+        "lts_desk_cycle",
     }
 )
 
