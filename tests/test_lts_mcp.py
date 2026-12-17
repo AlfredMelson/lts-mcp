@@ -1068,6 +1068,7 @@ The lemma below is prose, not a subgoal.
             "problems": [
                 {
                     "id": "Phys.1",
+                    "verify": "certified",
                     "title": "Yang-Mills Mass Gap",
                     "statement": long_stmt,
                     "status": "open",
@@ -1093,6 +1094,7 @@ The lemma below is prose, not a subgoal.
             "problems": [
                 {
                     "id": "Bio.1",
+                    "verify": "lean",
                     "title": "Protein Folding Energy",
                     "statement": "Find ground-state conformation bounds.",
                     "status": "open",
@@ -1126,6 +1128,9 @@ The lemma below is prose, not a subgoal.
             self.assertEqual(p_phys["verification"], "lean4")
             self.assertEqual(len(p_phys["items"]), 1)
             self.assertEqual(p_phys["items"][0]["id"], "Phys.1")
+            self.assertEqual(p_phys["items"][0].get("problem_url"), "https://lefttosolve.com/physics/p/Phys.1")
+            self.assertEqual(p_phys["items"][0].get("verification_type"), "certified")
+            self.assertIs(p_phys["items"][0].get("statement_truncated"), True)
             self.assertLessEqual(len(p_phys["items"][0]["statement"]), 400)
             self.assertEqual(p_phys["items"][0]["status"], "open")
             self.assertEqual(p_phys["items"][0]["difficulty"], 95)
@@ -1145,6 +1150,9 @@ The lemma below is prose, not a subgoal.
             self.assertEqual(p_bio["total"], 1)
             self.assertEqual(p_bio["matched"], 1)
             self.assertEqual(p_bio["items"][0]["id"], "Bio.1")
+            self.assertEqual(p_bio["items"][0].get("problem_url"), "https://lefttosolve.com/biology/p/Bio.1")
+            self.assertEqual(p_bio["items"][0].get("verification_type"), "lean")
+            self.assertIs(p_bio["items"][0].get("statement_truncated"), False)
 
         # Invalid or missing domain returns isError=True
         for bad_args in [{"domain": "chemistry"}, {}]:

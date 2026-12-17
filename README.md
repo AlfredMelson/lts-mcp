@@ -394,7 +394,7 @@ Key environment variables:
 | `solver` | 14 | `lts_find_problems`, `lts_triage_batch`, `lts_problem_state`, `lts_check_competing_prs`, `lts_wiki_search`, `lts_wiki_decl`, `lts_wiki_unlocks`, `lts_wiki_dossier`, `lts_submit_preflight`, `lts_team_ratchet`, `lts_stall_record`, `lts_stall_status`, `lts_negative_space`, `lts_prior_art_check` |
 | `reviewer` | 8 | `lts_review_next`, `lts_problem_state`, `lts_wiki_decl`, `lts_wiki_search`, `lts_wiki_dossier`, `lts_check_competing_prs`, `lts_status`, `lts_prior_art_check` |
 | `team` | 14 | `lts_wiki_frontier`, `lts_wiki_dossier`, `lts_problem_state`, `lts_team_create_plan`, `lts_team_status`, `lts_team_claim_lemma`, `lts_team_post_result`, `lts_team_ratchet`, `lts_team_export_plan`, `lts_ci_snapshot`, `lts_stall_record`, `lts_stall_status`, `lts_negative_space`, `lts_prior_art_check` |
-| `science` | 15 | `lts_science_problems`, `lts_status`, `lts_problem_state`, `lts_wiki_dossier`, `lts_triage_batch`, `lts_team_create_plan`, `lts_team_status`, `lts_team_claim_lemma`, `lts_team_post_result`, `lts_team_ratchet`, `lts_submit_preflight`, `lts_stall_record`, `lts_stall_status`, `lts_negative_space`, `lts_prior_art_check` |
+| `science` | 15 | Lists physics or biology candidates with statement previews, verification type, and problem-page links. Open the linked page for the full statement and exact verification contract; `lts_problem_state` is for mathematics. |
 | `desk` | 1 | Opt-in official proof workflow: `lts_desk_cycle`. Combine with `solver` for search and screening. |
 | `ops` | 8 | `lts_status`, `lts_sync`, `lts_refresh_live`, `lts_triage_batch`, `lts_check_competing_prs`, `lts_ci_snapshot`, `lts_prior_art_refresh`, `lts_prior_art_check` |
 | `full` *(default)* | 27 | All 27 tools |
