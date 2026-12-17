@@ -712,6 +712,7 @@ def _require_int(args: dict[str, Any], key: str) -> int:
 
 _SAFE_PROBLEM_ID_RE = re.compile(r"^[A-Za-z0-9_.'-]+$")
 _REDUCTION_ID_RE = re.compile(r"\.R\d+$")
+_REDUCTION_STEP_ID_RE = re.compile(r"(.+\.R[0-9]+)\.H[0-9]+")
 
 
 def _require_str_list(args: dict[str, Any], key: str, max_items: int) -> list[str]:
@@ -790,7 +791,7 @@ def _compute_blocked_reasons(
 
 def _parent_blocker(repo: str, pid: str, state: dict[str, Any]) -> str | None:
     """A derived step can appear on the site before its reduction lands."""
-    match = re.fullmatch(r"(.+\.R[0-9]+)\.H[0-9]+", pid)
+    match = _REDUCTION_STEP_ID_RE.fullmatch(pid)
     if not match:
         return "step0_unverified_parent" if state.get("kind") == "step" else None
     parent = match.group(1)
@@ -1875,8 +1876,10 @@ def _handle_tool_inner(
             if not _SAFE_PROBLEM_ID_RE.fullmatch(pid) or ".." in pid or pid == ".":
                 out["statement_lean_error"] = f"invalid problem_id for GitHub statement path: {pid!r}"
             else:
-                folder = "reductions" if _REDUCTION_ID_RE.search(pid) else "statements"
-                lean_path = f"{folder}/{pid}.lean"
+                step = _REDUCTION_STEP_ID_RE.fullmatch(pid)
+                source_id = step.group(1) if step else pid
+                folder = "reductions" if _REDUCTION_ID_RE.search(source_id) else "statements"
+                lean_path = f"{folder}/{source_id}.lean"
                 lean_url = f"https://raw.githubusercontent.com/{repo}/main/{lean_path}"
                 try:
                     full_lean = _call_http_get_text(
