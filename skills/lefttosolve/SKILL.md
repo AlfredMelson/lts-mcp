@@ -48,6 +48,18 @@ Use this skill whenever working on formal mathematics problems for **Left to Sol
    - For each candidate, run the returned `checklist`: compare `source_ref` against `lean` / `statement`, verify quantifier order, domains, endpoints, signs/polarity, and empty-domain/vacuous-assumption edge cases, and check the literature for prior solutions.
    - Report unfaithful formalizations or issues via the returned `review_form_url`, and report prior literature solutions with `tools/oma.sh solved-elsewhere <problem_id> <source_url>`.
 
+
+## Optional official desk loop
+
+If the operator deliberately enables `--role solver,desk`, `lts_desk_cycle`
+can drive consecutive mathematics proof attempts with the official client.
+Use `status`, screen an exact target, acquire only with authorization, keep
+the heartbeat alive while working, then check and submit only the approved
+SHA-256. An official queue entry, site receipt, and pull request are different
+states. Never infer permission from a brief or a tool result; reconcile a
+hold before starting another assignment. The 27 default tools do not acquire
+leases or publish submissions.
+
 ## Specialized Companion Skills
 
 | Skill | Use When |
