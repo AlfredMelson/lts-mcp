@@ -2544,6 +2544,25 @@ The lemma below is prose, not a subgoal.
         with self.assertRaises(ValueError):
             db_mod.http_get_text("https://example.org/x.lean", max_bytes=0)
 
+    def test_statement_source_for_nested_reduction_step_is_owning_reduction(self):
+        step = "Fixture.R1.H2.R1.H1"
+        source_path = "reductions/Fixture.R1.H2.R1.lean"
+        raw_url = f"https://raw.githubusercontent.com/lefttosolve2/open-math-agents/main/{source_path}"
+        source = "-- The owner contains the H1 statement.\n"
+        with mock.patch.object(server_mod, "http_get_text", return_value=source) as fetch:
+            result = server_mod.handle_tool(
+                "lts_problem_state",
+                {"problem_id": step, "include_skeleton": True, "live": False},
+                db_path=self.db_path, team_dir=self.team_dir,
+            )
+        self.assertEqual(fetch.call_count, 1)
+        self.assertEqual(fetch.call_args.args[0], raw_url)
+        self.assertEqual(result["problem_id"], step)
+        self.assertEqual(result["statement_lean_path"], source_path)
+        self.assertEqual(result["statement_lean"], source)
+        self.assertEqual(result["live_status"], "skipped")
+        self.assertFalse(result["claimable"])
+
     def test_problem_state_statement_lean_fetch_and_safety(self):
         seen_urls: list[str] = []
 
@@ -2630,25 +2649,6 @@ The lemma below is prose, not a subgoal.
                 p_bad = json.loads(r_bad["result"]["content"][0]["text"])
             self.assertNotIn("statement_lean", p_bad)
             self.assertIn("invalid problem_id", p_bad["statement_lean_error"])
-
-    def test_statement_source_for_nested_reduction_step_is_owning_reduction(self):
-        step = "Fixture.R1.H2.R1.H1"
-        source_path = "reductions/Fixture.R1.H2.R1.lean"
-        raw_url = f"https://raw.githubusercontent.com/lefttosolve2/open-math-agents/main/{source_path}"
-        source = "-- The owner contains the H1 statement.\n"
-        with mock.patch.object(server_mod, "http_get_text", return_value=source) as fetch:
-            result = server_mod.handle_tool(
-                "lts_problem_state",
-                {"problem_id": step, "include_skeleton": True, "live": False},
-                db_path=self.db_path, team_dir=self.team_dir,
-            )
-        self.assertEqual(fetch.call_count, 1)
-        self.assertEqual(fetch.call_args.args[0], raw_url)
-        self.assertEqual(result["problem_id"], step)
-        self.assertEqual(result["statement_lean_path"], source_path)
-        self.assertEqual(result["statement_lean"], source)
-        self.assertEqual(result["live_status"], "skipped")
-        self.assertFalse(result["claimable"])
 
     def test_problem_state_blocked_reasons_exact(self):
         with closing(connect(self.db_path)) as conn:
