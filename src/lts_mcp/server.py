@@ -1918,6 +1918,7 @@ def _handle_tool_inner(
                     out["truncated"] = True if upstream_truncated else truncated
                     out["next_offset"] = next_offset
                     out["statement_truncated_upstream"] = upstream_truncated
+                    out["statement_sha256_scope"] = None if upstream_truncated else "full_source_file_utf8"
                     if upstream_truncated:
                         out["statement_sha256"] = None
                         out["sha256"] = None
