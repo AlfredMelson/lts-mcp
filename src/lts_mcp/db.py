@@ -1019,10 +1019,14 @@ def cached_live_get_json(
     max_bytes: int = DEFAULT_LIVE_JSON_MAX_BYTES,
     timeout: float = 15.0,
     transform: Callable[[Any], Any] | None = None,
+    validate: Callable[[Any], None] | None = None,
     _http_get_conditional: Callable[..., tuple[Any, str | None, bool]] | None = None,
     _http_get_json: Callable[..., Any] | None = None,
 ) -> dict[str, Any]:
-    """Fetch JSON from a live endpoint with SQLite TTL + ETag 304 caching and stale fallback."""
+    """Fetch JSON with SQLite TTL, ETag revalidation, and last-good fallback.
+
+    If provided, validate must accept both new and stored data and raise ValueError for invalid data.
+    """
     now = time.time()
     row = conn.execute(
         "SELECT etag, payload_json, fetched_at FROM live_endpoint_cache WHERE cache_key = ?",
@@ -1037,6 +1041,8 @@ def cached_live_get_json(
         cached_fetched_at = float(row["fetched_at"])
         try:
             cached_data = json.loads(row["payload_json"])
+            if validate is not None:
+                validate(cached_data)
             has_cached = True
             cached_etag = (str(row["etag"]) or None) if row["etag"] else None
         except (ValueError, TypeError):
@@ -1098,6 +1104,8 @@ def cached_live_get_json(
                 "status": "error",
                 "warning": "cached payload missing for 304",
             }
+        if validate is not None:
+            validate(data)
         stored_data = transform(data) if transform is not None else data
         serialized = json.dumps(stored_data, ensure_ascii=False)
     except urllib.error.HTTPError as exc:
@@ -1592,13 +1600,13 @@ def refresh_fast(
         se_stats: dict[str, int] | None = None
         ledger_summary: dict[str, Any] | None = None
 
-        def _require_dict(endpoint: str):
-            def _tx(doc: Any) -> dict[str, Any]:
-                if not isinstance(doc, dict):
-                    raise ValueError(f"invalid JSON object from {endpoint}")
-                return doc
+        def _validate_map(doc: Any) -> None:
+            if not isinstance(doc, dict) or not isinstance(doc.get("live"), dict) or not isinstance(doc.get("solved"), list):
+                raise ValueError("invalid /api/map response: expected a live object and solved list")
 
-            return _tx
+        def _validate_reports(doc: Any) -> None:
+            if not isinstance(doc, dict) or not isinstance(doc.get("reports"), dict):
+                raise ValueError("invalid /api/solved-elsewhere response: expected a reports object")
 
         def _fetch_dict(endpoint: str) -> dict[str, Any] | None:
             try:
@@ -1624,7 +1632,7 @@ def refresh_fast(
                 f"{site}/api/map",
                 ttl_seconds=float(ttl_seconds),
                 force_refresh=force,
-                transform=_require_dict("/api/map"),
+                validate=_validate_map,
             )
             if map_res["status"] in ("error", "stale_fallback") and map_res["warning"]:
                 errors["/api/map"] = map_res["warning"]
@@ -1641,7 +1649,7 @@ def refresh_fast(
                 f"{site}/api/solved-elsewhere",
                 ttl_seconds=float(ttl_seconds),
                 force_refresh=force,
-                transform=_require_dict("/api/solved-elsewhere"),
+                validate=_validate_reports,
             )
             if se_res["status"] in ("error", "stale_fallback") and se_res["warning"]:
                 errors["/api/solved-elsewhere"] = se_res["warning"]
