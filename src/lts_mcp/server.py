@@ -22,7 +22,7 @@ from datetime import datetime
 from pathlib import Path
 from typing import Any
 
-from . import __version__
+from . import __version__, pr_files
 from .db import (
     DEFAULT_DB,
     DEFAULT_REPO,
@@ -220,12 +220,17 @@ TOOLS: list[dict[str, Any]] = [
     },
     {
         "name": "lts_check_competing_prs",
-        "description": "STEP 0 preflight: query GitHub's public Search Issues API for open PRs targeting main whose title references problem_id." + _UNTRUSTED_HINT,
+        "description": "STEP 0 preflight: query GitHub's public Search Issues API for open PRs targeting main by title. Set inspect_files=true to verify paths for title/body hits and optional pr_numbers. Coverage is limited to those candidates." + _UNTRUSTED_HINT,
         "annotations": _annot(read_only=True, idempotent=True, open_world=True),
         "inputSchema": {
             "type": "object",
             "required": ["problem_id"],
-            "properties": {"problem_id": {"type": "string"}},
+            "properties": {
+                "problem_id": {"type": "string"},
+                "inspect_files": {"type": "boolean", "default": False},
+                "pr_numbers": {"type": "array", "items": {"type": "integer", "minimum": 1},
+                               "maxItems": pr_files.MAX_PRS, "description": "Extra batch PRs for file inspection."},
+            },
         },
     },
     {
@@ -765,11 +770,13 @@ def _search_github_prs(
     query_expr: str,
     per_page: int = 100,
     ttl_seconds: int = 20,
+    include_body: bool = False,
 ) -> dict[str, Any]:
     """Query GitHub Search Issues API with 20s SQLite cache, ETag 304 revalidation, and fail-closed errors."""
+    scope = "title,body" if include_body else "title"
     qs = urllib.parse.urlencode(
         {
-            "q": f"repo:{repo} is:pr is:open base:main in:title {query_expr}",
+            "q": f"repo:{repo} is:pr is:open base:main in:{scope} {query_expr}",
             "per_page": per_page,
         }
     )
@@ -1569,8 +1576,12 @@ def _handle_tool_inner(
         if raw_pid is None or not isinstance(raw_pid, str) or not raw_pid.strip():
             _require_str(args, "problem_id")
         pid = validate_search_problem_id(raw_pid)
+        inspect_files = _opt_bool(args, "inspect_files", False)
+        extra = pr_files.extra_numbers(args.get("pr_numbers", []))
+        if extra and not inspect_files:
+            raise ValueError("pr_numbers requires inspect_files=true")
         with closing(connect(db_path)) as conn:
-            res = _search_github_prs(conn, repo, f'"{pid}"', per_page=100, ttl_seconds=20)
+            res = _search_github_prs(conn, repo, f'"{pid}"', include_body=inspect_files)
         if not res["ok"]:
             err_out: dict[str, Any] = {
                 "ok": False,
@@ -1583,6 +1594,8 @@ def _handle_tool_inner(
                 err_out["status_code"] = res["status_code"]
             return err_out
         data = res["data"]
+        if inspect_files:
+            return pr_files.inspect_candidates(repo, pid, data, extra)
         raw_items = data.get("items")
         items_len = len(raw_items) if isinstance(raw_items, list) else 0
         competing_prs = _normalize_pr_items(data)

@@ -245,6 +245,20 @@ Key environment variables:
 | `lts_review_next` | `read-only` | Pull highest-difficulty solved, unconfirmed, unflagged problems for statement-fidelity audit |
 | `lts_ci_snapshot` | `read-only` | Compact CI run/job/artifact snapshot (`run_id`, `elapsed_s`, `artifacts`, timeout notice) |
 
+### Inspect competing PR files
+
+For batches, call `lts_check_competing_prs` with file inspection enabled. For example:
+
+```json
+{"problem_id": "Example.R1.H2", "inspect_files": true, "pr_numbers": [123]}
+```
+
+This searches open PR titles and bodies targeting `main` and adds any supplied PR numbers. Use `pr_numbers` for known batches that omit the ID from both fields. The default title-only check and `lts_triage_batch` are unchanged.
+
+In this mode, `total_count` counts GitHub search hits. `inspected_prs` records each checked head SHA, file count and matching paths. `competing_prs` contains only path matches. These include proofs, statements, the requested reduction and immediate reduction slots such as `reductions/Example.R1.H2.R3.lean`. Removed files and rename sources count for review. No patch text is returned.
+
+**Check `verified` first.** It covers only the search results and supplied numbers. A PR omitted by search and absent from the supplied list can still overlap. Inspection checks at most six PRs and 300 files per PR, using two metadata requests and one request per 100 files per PR. Incomplete searches, limits, unavailable files or changed refs leave the result unverified. Check `errors`, `blocked_reason` and `unverified_pr_numbers` before proceeding.
+
 ### Operational Invariants (Mandatory)
 
 1. **STEP 0 Fail-Closed Rule:** Before proving or claiming, call `lts_triage_batch(problem_ids)` (1–6 IDs) or `lts_check_competing_prs(problem_id)` + `lts_problem_state(problem_id)`. Proceed **only** when `verified == true`, `claimable == true`, and `safe_to_attempt == true`. Skip immediately on any `blocked_reasons` (`solved`, `pending`, `claimed`, `live_agents`, `flagged`, `known`, `solved_elsewhere`, `competing_pr`, `step0_unverified_*`, `not_found`, `gone`). Skipping verification fails closed: `lts_triage_batch(check_prs=false)` and `lts_problem_state(live=false)` emit `step0_unverified_skipped`, and live lookup errors emit `step0_unverified_error`.
