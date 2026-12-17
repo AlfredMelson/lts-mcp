@@ -220,7 +220,7 @@ TOOLS: list[dict[str, Any]] = [
     },
     {
         "name": "lts_problem_state",
-        "description": "Look up problem state from the local index, live site, and active team plan. This does not check competing PRs and cannot establish that it is safe to claim. Pair with lts_check_competing_prs or use lts_triage_batch before working. Set include_skeleton=true to fetch Lean skeletons without cloning Git." + _UNTRUSTED_HINT,
+        "description": "Look up mathematics problem state from the local index, live site, and active team plan. For physics or biology, use lts_science_problems and open the returned challenge page. This does not check competing PRs and cannot establish that it is safe to claim. Pair with lts_check_competing_prs or use lts_triage_batch before working. Set include_skeleton=true to fetch Lean skeletons without cloning Git." + _UNTRUSTED_HINT,
         "annotations": _annot(read_only=True, idempotent=True, open_world=True),
         "inputSchema": {
             "type": "object",
@@ -308,7 +308,7 @@ TOOLS: list[dict[str, Any]] = [
     },
     {
         "name": "lts_science_problems",
-        "description": "Fetch and filter Left to Solve science challenges from /api/physics or /api/biology." + _UNTRUSTED_HINT,
+        "description": "Find physics or biology challenges and their verification type. Statements are previews; open problem_url for the full statement and verification contract." + _UNTRUSTED_HINT,
         "annotations": _annot(read_only=True, idempotent=True, open_world=True),
         "inputSchema": {
             "type": "object",
@@ -2276,13 +2276,22 @@ def _handle_tool_inner(
         items = []
         for p in filtered[:limit]:
             stmt = str(p.get("statement") or "")
-            if len(stmt) > 400:
-                stmt = stmt[:397] + "..."
+            truncated = len(stmt) > 400
+            science_id = p.get("id")
             entry: dict[str, Any] = {
-                "id": p.get("id"),
+                "id": science_id,
                 "title": p.get("title"),
-                "statement": stmt,
+                "statement": stmt[:397] + "..." if truncated else stmt,
+                "statement_truncated": truncated,
             }
+            if (
+                isinstance(science_id, str) and 0 < len(science_id) <= 300
+                and _SAFE_PROBLEM_ID_RE.fullmatch(science_id) and ".." not in science_id and science_id != "."
+            ):
+                entry["problem_url"] = f"{site}/{domain}/p/{urllib.parse.quote(science_id, safe='')}"
+            verification_type = p.get("verify")
+            if isinstance(verification_type, str) and re.fullmatch(r"[A-Za-z0-9_-]{1,40}", verification_type):
+                entry["verification_type"] = verification_type
             for extra_key in ("status", "challenge", "difficulty"):
                 if extra_key in p:
                     entry[extra_key] = p[extra_key]
