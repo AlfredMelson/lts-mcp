@@ -3,10 +3,13 @@
 from __future__ import annotations
 
 import argparse
+import base64
+import binascii
 import hashlib
 import inspect
 import json
 import logging
+import math
 import os
 import platform
 import re
@@ -29,6 +32,7 @@ from .db import (
     DEFAULT_SITE,
     DEFAULT_WIKI,
     SCHEMA_VERSION,
+    ProblemSortKey,
     _slim_stats_payload,
     _summarize_ledger,
     cached_live_get_json,
@@ -193,7 +197,7 @@ TOOLS: list[dict[str, Any]] = [
     },
     {
         "name": "lts_find_problems",
-        "description": "Fast local SQL/FTS5 search over indexed Left to Solve problems. Defaults to open, unflagged, unclaimed, unsolved targets." + _UNTRUSTED_HINT,
+        "description": "Fast local SQL/FTS5 search over indexed Left to Solve problems. Defaults to open, unflagged, unclaimed, unsolved targets. Pass next_cursor back as cursor to continue with the same filters." + _UNTRUSTED_HINT,
         "annotations": _annot(read_only=True, idempotent=True, open_world=False),
         "inputSchema": {
             "type": "object",
@@ -207,6 +211,8 @@ TOOLS: list[dict[str, Any]] = [
                 "max_difficulty": {"type": "number"},
                 "min_difficulty": {"type": "number"},
                 "limit": {"type": "integer", "default": 20},
+                "cursor": {"type": "string", "description": "Previous page's next_cursor; keep the search filters unchanged."},
+                "compact": {"type": "boolean", "default": False, "description": "Omit excerpts for lightweight candidate screening."},
             },
         },
     },
@@ -1656,20 +1662,31 @@ def _handle_tool_inner(
             "max_difficulty": args.get("max_difficulty"),
             "min_difficulty": args.get("min_difficulty"),
         }
+        fingerprint = hashlib.sha256(json.dumps(search_kwargs, sort_keys=True).encode("utf-8")).hexdigest()
+        after = _decode_problem_cursor(args.get("cursor"), fingerprint)
+        compact = _opt_bool(args, "compact", False)
         with closing(connect(db_path)) as conn:
+            conn.execute("BEGIN")  # Page and count use the same SQLite snapshot.
             rows, has_more = query_problems_page(
                 conn,
                 **search_kwargs,
                 limit=_opt_int(args, "limit", 20),
+                after=after,
             )
-            total_matched = count_problems(conn, **search_kwargs) if has_more else len(rows)
+            total_matched = count_problems(conn, **search_kwargs) if has_more or after is not None else len(rows)
             indexed_total = conn.execute("SELECT COUNT(*) FROM problems").fetchone()[0] if not rows else None
         out = {
             "count": len(rows),
             "total_matched": total_matched,
-            "has_more": total_matched > len(rows),
+            "has_more": has_more,
             "items": rows,
         }
+        if has_more:
+            last = rows[-1]
+            out["next_cursor"] = _encode_problem_cursor((last["difficulty"], last["id"]), fingerprint)
+        if compact:
+            for row in rows:
+                row.pop("excerpt", None)
         if indexed_total == 0:
             out["hint"] = "Local SQLite index is empty. Call lts_sync (e.g. max_pages=10) or lts_refresh_live first."
         return out
@@ -2588,6 +2605,36 @@ def _handle_tool_inner(
 
 def _rpc_error(req_id: Any, code: int, message: str) -> dict[str, Any]:
     return {"jsonrpc": "2.0", "id": req_id, "error": {"code": code, "message": message}}
+
+
+def _encode_problem_cursor(key: ProblemSortKey, fingerprint: str) -> str:
+    data = json.dumps([1, fingerprint, *key], separators=(",", ":")).encode("ascii")
+    return base64.urlsafe_b64encode(data).decode("ascii")
+
+
+def _decode_problem_cursor(value: Any, fingerprint: str) -> ProblemSortKey | None:
+    if value is None:
+        return None
+    try:
+        if not isinstance(value, str) or not 1 <= len(value) <= 8192:
+            raise ValueError
+        raw = json.loads(base64.b64decode(value, altchars=b"-_", validate=True))
+        if not isinstance(raw, list) or len(raw) != 4 or type(raw[0]) is not int or raw[0] != 1:
+            raise ValueError
+        _, actual_fingerprint, difficulty, problem_id = raw
+        if not isinstance(problem_id, str) or not problem_id or "\x00" in problem_id:
+            raise ValueError
+        if difficulty is not None and not isinstance(difficulty, str):
+            if type(difficulty) not in (int, float):
+                raise ValueError
+            difficulty = float(difficulty)
+            if math.isnan(difficulty):
+                raise ValueError
+    except (ValueError, binascii.Error, UnicodeError, OverflowError, RecursionError):
+        raise ValueError("invalid problem search cursor; restart the search without a cursor") from None
+    if actual_fingerprint != fingerprint:
+        raise ValueError("problem search cursor does not match these filters; restart without a cursor")
+    return difficulty, problem_id
 
 
 def dispatch_rpc(

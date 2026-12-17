@@ -1953,6 +1953,9 @@ def _build_problem_where(
     return where, params
 
 
+ProblemSortKey = tuple[float | str | None, str]
+
+
 def _execute_problem_search(
     conn: sqlite3.Connection,
     query: str = "",
@@ -1965,6 +1968,7 @@ def _execute_problem_search(
     min_difficulty: float | None = None,
     limit: int | None = 20,
     count_only: bool = False,
+    after: ProblemSortKey | None = None,
 ) -> Any:
     where, params = _build_problem_where(
         kind=kind,
@@ -1975,6 +1979,15 @@ def _execute_problem_search(
         max_difficulty=max_difficulty,
         min_difficulty=min_difficulty,
     )
+    if after is not None:
+        difficulty, problem_id = after
+        # Match ORDER BY exactly, including its final bucket of unscored rows.
+        if difficulty is None:
+            where.append("(p.difficulty IS NULL AND p.id > ?)")
+            params.append(problem_id)
+        else:
+            where.append("(p.difficulty IS NULL OR p.difficulty > ? OR (p.difficulty = ? AND p.id > ?))")
+            params.extend((difficulty, difficulty, problem_id))
     where_sql = ("WHERE " + " AND ".join(where)) if where else ""
     select_sql = "COUNT(*)" if count_only else "p.*"
     order_limit_sql = "" if count_only else "ORDER BY p.difficulty IS NULL, p.difficulty ASC, p.id ASC LIMIT ?"
@@ -2059,8 +2072,10 @@ def query_problems_page(
     max_difficulty: float | None = None,
     min_difficulty: float | None = None,
     limit: int = 20,
+    *,
+    after: ProblemSortKey | None = None,
 ) -> tuple[list[dict[str, Any]], bool]:
-    """Fetch up to `limit` matching problems plus a `has_more` flag using a single LIMIT+1 query."""
+    """Read up to `limit` rows strictly after the supplied key, plus a lookahead flag."""
     clamped = max(1, min(int(limit), 100))
     rows = _execute_problem_search(
         conn,
@@ -2073,6 +2088,7 @@ def query_problems_page(
         max_difficulty=max_difficulty,
         min_difficulty=min_difficulty,
         limit=clamped + 1,
+        after=after,
     )
     has_more = len(rows) > clamped
     return rows[:clamped], has_more
