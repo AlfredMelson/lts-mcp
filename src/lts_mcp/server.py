@@ -316,7 +316,10 @@ TOOLS: list[dict[str, Any]] = [
             "required": ["domain"],
             "properties": {
                 "domain": {"type": "string", "enum": ["physics", "biology"]},
-                "query": {"type": "string", "default": ""},
+                "query": {
+                    "type": "string", "default": "",
+                    "description": "Match part of a problem ID, title, statement, or catalogue subject tag.",
+                },
                 "limit": {"type": "integer", "default": 20},
             },
         },
@@ -2308,6 +2311,10 @@ def _handle_tool_inner(
                 if q_low in str(p.get("id") or "").lower()
                 or q_low in str(p.get("title") or "").lower()
                 or q_low in str(p.get("statement") or "").lower()
+                or (
+                    isinstance(fields := p.get("fields"), list)
+                    and any(isinstance(field, str) and q_low in field.lower() for field in fields)
+                )
             ]
         else:
             filtered = problems
