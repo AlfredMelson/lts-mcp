@@ -371,7 +371,7 @@ Key environment variables:
 - `LTS_ROLE`: default `--role` profile (`full` if unset)
 - `LTS_DB`: SQLite corpus path (default `~/.cache/lts-mcp/corpus.sqlite`)
 - `LTS_TEAM_DIR`: shared Teamwork Mode directory (default `~/.cache/lts-mcp/teams`)
-- `LTS_SITE`: base site URL (default `https://lefttosolve.com`)
+- `LTS_SITE`: base site URL (default `https://lefttosolve.com`). Use a separate `LTS_DB` for each desk if you want to keep their indexed data separate.
 - `LTS_WIKI`: base wiki URL (default `https://wiki.lefttosolve.com`)
 - `LTS_GITHUB_TOKEN` *(fallback `GITHUB_TOKEN`, `GH_TOKEN`)*: optional GitHub bearer token for higher STEP 0 search quota
 - `LTS_VERIFY_CMD`: shell command invoked on `0-sorry` Lean promotion, `lts_team_post_result(kind="lemma")`, and `lts_submit_preflight` kernel verification (receives temp `.lean` file path as final arg; recommended: `python3 -m lts_mcp.verifier` or `lts-lean-verify`)

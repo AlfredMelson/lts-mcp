@@ -1531,7 +1531,7 @@ def refresh_fast(
     ttl_seconds: int = 15,
     include_graveyard: bool = False,
 ) -> dict[str, Any]:
-    """Refresh live agent counts, solved IDs, solved-elsewhere reports, and ledger via 3 fast GETs."""
+    """Refresh desk counts, solved IDs, reports, ledger, and optionally the graveyard."""
     site = site.rstrip("/")
     with _sync_lock(db_path):
         if not force and ttl_seconds > 0:
@@ -1542,7 +1542,7 @@ def refresh_fast(
                     ).fetchall()
                 )
             raw_ns = meta.get("last_live_refresh_ns")
-            if raw_ns is not None and meta.get('last_live_refresh_site') == site:
+            if raw_ns is not None and meta.get("last_live_refresh_site") == site:
                 try:
                     last_ns = int(raw_ns)
                 except (ValueError, TypeError):
@@ -1561,7 +1561,7 @@ def refresh_fast(
                         refreshed_at = int(meta.get("last_fast_refresh") or (last_ns // 1_000_000_000))
                     except (ValueError, TypeError):
                         refreshed_at = int(last_ns // 1_000_000_000)
-                    return {
+                    coalesced: dict[str, Any] = {
                         "ok": True,
                         "coalesced": True,
                         "db_path": str(db_path),
@@ -1574,6 +1574,16 @@ def refresh_fast(
                         "solved_elsewhere": None,
                         "ledger": cached_ledger,
                     }
+                    if include_graveyard:
+                        # The coalesced core refresh may not have requested this feed.
+                        with closing(connect(db_path)) as conn:
+                            gy = refresh_graveyard(conn, base_url=site, ttl_seconds=float(ttl_seconds))
+                        coalesced["graveyard_count"] = gy.get("graveyard_count", 0)
+                        coalesced["stale"] = bool(gy.get("stale"))
+                        coalesced["fetched_at"] = max(coalesced["fetched_at"], gy.get("fetched_at", 0))
+                        if "graveyard_error" in gy:
+                            coalesced["graveyard_error"] = gy["graveyard_error"]
+                    return coalesced
 
         now_ns = time.time_ns()
         now = int(now_ns // 1_000_000_000)
@@ -1660,8 +1670,8 @@ def refresh_fast(
                     ("last_live_refresh_ns", str(now_ns)), ("last_live_refresh_site", site),
                 ))
             else:
-                # A partial refresh may have changed the shared snapshot.
-                conn.execute("DELETE FROM meta WHERE key IN ('last_live_refresh_ns', 'last_live_refresh_site')")
+                # Preserve the last successful timestamp, but don't coalesce a partial snapshot.
+                conn.execute("DELETE FROM meta WHERE key = 'last_live_refresh_site'")
             if ledger_doc is not None:
                 meta_rows.append(("ledger_json", json.dumps(ledger_doc, ensure_ascii=False)))
                 ledger_summary = _summarize_ledger(ledger_doc)
