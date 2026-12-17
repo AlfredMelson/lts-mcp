@@ -35,6 +35,11 @@ VALID_RATCHET_MODES = ("lean_proof", "lower_bound", "upper_bound", "interval_wid
 MAX_LEAN_CODE_CHARS = 131_072
 MAX_TEXT_FIELD_CHARS = 16_384
 MAX_AUTHOR_CHARS = 128
+_TEAMWORK_IMPORT_HINT = (
+    "Teamwork accepts snippets without import declarations; a Lake project resolves imports but does not insert them. "
+    "For a full Mathlib file, run lts-lean-verify --project <lake-project> <file.lean>."
+    " This checks the file locally; it does not mark the Teamwork lemma DONE."
+)
 
 # Mirrors Left to Solve's lib/snippet.ts and tools/lint.py forbidden Lean constructs (outside comments).
 FORBIDDEN_PATTERNS: list[tuple[str, re.Pattern[str]]] = [
@@ -923,7 +928,10 @@ def post_result(
     if kind == "lemma":
         lint_errors = lint_lean_snippet(lean_code)
         if lint_errors:
-            return {"ok": False, "error": "Lean snippet failed LTS safety lint", "lint_errors": lint_errors}
+            rejection: dict[str, Any] = {"ok": False, "error": "Lean snippet failed LTS safety lint", "lint_errors": lint_errors}
+            if "forbidden construct: import" in lint_errors:
+                rejection["hint"] = _TEAMWORK_IMPORT_HINT
+            return rejection
 
     dead_end_result: dict[str, Any] | None = None
     with _plan_lock(problem_id, team_dir):
@@ -1436,6 +1444,8 @@ def record_ratchet(
             )
         if lint_errors:
             out["lint_errors"] = lint_errors
+            if "forbidden construct: import" in lint_errors:
+                out["hint"] = _TEAMWORK_IMPORT_HINT
         if verify_error is not None:
             out["verify_error"] = verify_error
 

@@ -111,6 +111,14 @@ lts-mcp --doctor                     # probes the verifier with a trivial theore
 
 The wrapper runs `lean --json` (or `lake env lean --json` inside `LTS_LEAN_PROJECT` or the nearest Lake project) on the candidate `.lean` file, rejects compiler errors and any `sorry`/`admit` warning, appends `#print axioms` for every non-private `theorem`/`lemma`, and accepts only Lean's standard axioms (`propext`, `Classical.choice`, `Quot.sound`). Unsupported declaration syntax fails closed. With `LTS_REQUIRE_VERIFIER=1`, missing `LTS_VERIFY_CMD` blocks `lts_team_ratchet`/`lts_team_post_result` Lean promotion and fails `lts_submit_preflight` and `lts_doctor`; missing `LTS_BOUND_VERIFY_CMD` discards bound ratchets. Standalone mode supports core Lean (Mathlib's `lemma` command is rewritten to `theorem`); set `LTS_LEAN_PROJECT` or place the file inside a Lake project to resolve Mathlib imports.
 
+**Mathlib files vs. Teamwork snippets:** `lts-lean-verify --project <lake-project> <file.lean>`
+checks a full local file, including its imports, using that project's installed
+dependencies. Teamwork posts and ratchet attempts accept import-free snippets:
+`LTS_LEAN_PROJECT` makes modules resolvable but does not insert imports or change
+the snippet rules. Do not remove a required import just to satisfy snippet lint.
+Use the file verifier for that proof; a local file pass does not mark the
+Teamwork lemma `DONE` or submit it.
+
 **Contributors (editable install from source):**
 
 ```bash

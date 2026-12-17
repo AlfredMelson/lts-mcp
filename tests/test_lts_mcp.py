@@ -154,6 +154,25 @@ class LtsMcpTests(unittest.TestCase):
         self.assertTrue(any("import" in e for e in lint_lean_snippet("import Mathlib\nlemma bad : True := trivial")))
         self.assertTrue(any("declares no lemma" in e for e in lint_lean_snippet("def x := 1")))
 
+    def test_teamwork_import_error_guides_file_verification_without_relaxing_lint(self):
+        pid = "FictionalMathlibGuidance"
+        code = "import Mathlib.Data.Nat.Basic\ntheorem pilot : 1 = 1 := rfl"
+        create_or_merge_plan(pid, "fixture", lemmas=[{"name": "pilot", "statement": ": 1 = 1"}], team_dir=self.team_dir)
+        with mock.patch.object(teamwork_mod, "run_verifier_detail") as verifier:
+            direct = post_result(pid, "lemma", "pilot", lemma_name="pilot", lean_code=code, team_dir=self.team_dir)
+            ratchet = record_ratchet(pid, "pilot", author="pilot", sorry_count=0, lean_code=code, team_dir=self.team_dir)
+            unrelated = post_result(pid, "lemma", "pilot", lemma_name="pilot", lean_code="theorem pilot : 1 = 1 := by sorry", team_dir=self.team_dir)
+        verifier.assert_not_called()
+        self.assertFalse(direct["ok"])
+        self.assertEqual(ratchet["decision"], "discard")
+        self.assertFalse(ratchet["promoted_to_proved"])
+        for result in (direct, ratchet):
+            self.assertIn("forbidden construct: import", result["lint_errors"])
+            self.assertIn("lts-lean-verify --project", result.get("hint", ""))
+            self.assertIn("does not mark", result.get("hint", ""))
+        self.assertNotIn("hint", unrelated)
+        self.assertEqual(export_lts_board(pid, self.team_dir)["lts_done_posts"], [])
+
     def test_teamwork_multi_head_flow_and_export(self):
         plan_text = """PLAN: induction on n.
 - lemma base_case : f 0 = 1 -- trivial base
