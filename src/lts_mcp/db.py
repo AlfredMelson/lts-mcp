@@ -1701,6 +1701,10 @@ def refresh_live(
     )
 
 
+class ProblemPageError(ValueError):
+    """A required corpus page could not be fetched or decoded."""
+
+
 def sync_corpus(
     db_path: Path = DEFAULT_DB,
     site: str = DEFAULT_SITE,
@@ -1724,10 +1728,20 @@ def sync_corpus(
 
     def _fetch_page(page_offset: int) -> tuple[int, list[dict[str, Any]], int | None]:
         url = f"{site}/api/problems?kind={kind_param}&limit={page_size}&offset={page_offset}"
-        data = http_get_json(url)
-        items = data.get("items") if isinstance(data, dict) else None
-        total_avail = data.get("total") if isinstance(data, dict) and isinstance(data.get("total"), int) else None
-        return page_offset, (items if isinstance(items, list) else []), total_avail
+        page = f"/api/problems (offset={page_offset})"
+        try:
+            data = http_get_json(url)
+        except urllib.error.HTTPError as exc:
+            exc.close()
+            raise ProblemPageError(f"{page}: HTTP {exc.code}") from exc
+        except (urllib.error.URLError, OSError) as exc:
+            raise ProblemPageError(f"{page}: request failed; check connectivity, DNS, or proxy settings") from exc
+        except ValueError as exc:
+            raise ProblemPageError(f"{page}: invalid JSON response") from exc
+        if not isinstance(data, dict) or not isinstance(data.get("items"), list):
+            raise ProblemPageError(f"{page}: expected a JSON object with an items list")
+        total_avail = data.get("total") if isinstance(data.get("total"), int) else None
+        return page_offset, data["items"], total_avail
 
     with _sync_lock(db_path):
         now = int(time.time())
@@ -2420,16 +2434,20 @@ def cli_main(argv: list[str] | None = None) -> int:
     ap.add_argument("--no-reviews", action="store_true")
     ap.add_argument("--fast-refresh", action="store_true", help="Also run fast 3-GET refresh (/api/map, /api/solved-elsewhere, /api/ledger)")
     a = ap.parse_args(argv)
-    res = sync_corpus(
-        db_path=a.db,
-        site=a.site,
-        max_pages=a.max_pages,
-        include_reviews=not a.no_reviews,
-        kind=a.kind,
-        offset=a.offset,
-        workers=a.workers,
-        include_fast_refresh=a.fast_refresh,
-    )
+    try:
+        res = sync_corpus(
+            db_path=a.db,
+            site=a.site,
+            max_pages=a.max_pages,
+            include_reviews=not a.no_reviews,
+            kind=a.kind,
+            offset=a.offset,
+            workers=a.workers,
+            include_fast_refresh=a.fast_refresh,
+        )
+    except ProblemPageError as exc:
+        print(f"lts-index: {exc}. Last successful index sync was not updated.", file=sys.stderr)
+        return 1
     print(json.dumps(res, indent=2))
     return 0
 

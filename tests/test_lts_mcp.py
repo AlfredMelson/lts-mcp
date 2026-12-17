@@ -407,6 +407,45 @@ class LtsMcpTests(unittest.TestCase):
                 self.assertTrue(get_problem(conn, "P.2")["flagged"])
                 self.assertTrue(get_problem(conn, "P.3")["known"])
 
+    def test_malformed_problem_page_preserves_last_successful_sync(self):
+        for response in ({"total": 2}, {"items": {}, "total": 2}):
+            with self.subTest(response=response), mock.patch.object(
+                db_mod, "cached_live_get_json", return_value={"data": {}}
+            ):
+                old = {"id": "P.old", "title": "Original"}
+                first = {"items": [old], "total": 1}
+                with mock.patch.object(db_mod, "http_get_json", return_value=first), mock.patch.object(
+                    db_mod.time, "time", return_value=100
+                ):
+                    sync_corpus(db_path=self.db_path, max_pages=1, include_reviews=False)
+                next_page = {"items": [{"id": "P.new", "title": "Uncommitted"}], "total": 2}
+                with mock.patch.object(db_mod, "http_get_json", side_effect=[next_page, response]), mock.patch.object(
+                    db_mod.time, "time", return_value=200
+                ):
+                    with self.assertRaisesRegex(ValueError, r"/api/problems.*offset=1"):
+                        sync_corpus(db_path=self.db_path, max_pages=2, page_size=1, include_reviews=False)
+                with closing(connect(self.db_path)) as conn:
+                    self.assertEqual(conn.execute("SELECT value FROM meta WHERE key='last_sync'").fetchone()[0], "100")
+                    self.assertIsNotNone(get_problem(conn, "P.old"))
+                    self.assertIsNone(get_problem(conn, "P.new"))
+
+    def test_index_cli_reports_bad_page_but_accepts_valid_empty_page(self):
+        for response, code in (({"total": 3}, 1), ({"items": [], "total": 0}, 0)):
+            with self.subTest(response=response), mock.patch.object(
+                db_mod, "cached_live_get_json", return_value={"data": {}}
+            ), mock.patch.object(db_mod, "http_get_json", return_value=response), mock.patch(
+                "sys.stdout", new_callable=io.StringIO
+            ) as stdout, mock.patch("sys.stderr", new_callable=io.StringIO) as stderr:
+                result = db_mod.cli_main(["--db", str(self.db_path), "--max-pages", "1", "--no-reviews"])
+                self.assertEqual(result, code)
+                if code:
+                    self.assertIn("/api/problems", stderr.getvalue())
+                    self.assertNotIn("Traceback", stderr.getvalue())
+                    with closing(connect(self.db_path)) as conn:
+                        self.assertIsNone(conn.execute("SELECT value FROM meta WHERE key='last_sync'").fetchone())
+                else:
+                    self.assertEqual(json.loads(stdout.getvalue())["total_indexed"], 0)
+
     def test_lint_lean_snippet_matches_team_test_ground_truth(self):
         good = [
             "lemma foo (n : ℕ) : n + 0 = n := by simp",
