@@ -407,7 +407,7 @@ TOOLS: list[dict[str, Any]] = [
     },
     {
         "name": "lts_team_export_plan",
-        "description": "Teamwork Mode: export LTS Team Board `PLAN:` / `DONE:` posts + assembled Lean skeleton with teammate credit headers." + _UNTRUSTED_HINT,
+        "description": "Teamwork Mode: export LTS Team Board `PLAN:` posts, verifier-checked `DONE:` posts, and separately labeled draft proofs with teammate credit." + _UNTRUSTED_HINT,
         "annotations": _annot(read_only=True, idempotent=True, open_world=False),
         "inputSchema": {
             "type": "object",

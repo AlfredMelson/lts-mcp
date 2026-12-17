@@ -181,7 +181,8 @@ class LtsMcpTests(unittest.TestCase):
         self.assertFalse(bad["ok"])
 
         # Clean lemma accepted and exported with credit comment.
-        good = post_result("Erdos.101", "lemma", "agent-b", lemma_name="base_case", lean_code="lemma base_case : f 0 = 1 := rfl", team_dir=self.team_dir)
+        with mock.patch.object(teamwork_mod, "run_verifier_detail", return_value={"configured": True, "passed": True}):
+            good = post_result("Erdos.101", "lemma", "agent-b", lemma_name="base_case", lean_code="lemma base_case : f 0 = 1 := rfl", team_dir=self.team_dir)
         self.assertTrue(good["ok"])
 
         exp = export_lts_board("Erdos.101", team_dir=self.team_dir)
@@ -199,6 +200,60 @@ class LtsMcpTests(unittest.TestCase):
                 "send_batch": "OMA_SUBMIT=shadow tools/oma.sh send",
             },
         )
+
+    def test_teamwork_draft_export_and_reverify_preserve_credit(self):
+        pid = "FictionalTeamProof"
+        code = "lemma pilot : 1 = 1 := rfl"
+        create_or_merge_plan(pid, "fixture", lemmas=[{"name": "pilot", "statement": ": 1 = 1"}], team_dir=self.team_dir)
+        def post(author):
+            return post_result(pid, "lemma", author, lemma_name="pilot", lean_code=code, team_dir=self.team_dir)
+
+        with mock.patch.dict(os.environ, {"LTS_VERIFY_CMD": "", "LTS_REQUIRE_VERIFIER": "0"}):
+            self.assertTrue(post("alice")["ok"])
+        with mock.patch.dict(os.environ, {"LTS_VERIFY_CMD": "", "LTS_REQUIRE_VERIFIER": "1"}):
+            exp = export_lts_board(pid, self.team_dir)
+        self.assertEqual(exp["lts_done_posts"], [])
+        self.assertEqual(exp["oma_commands"]["done"], [])
+        self.assertNotIn(code, exp["assembled_lean"])
+        self.assertNotIn(code, exp["reduction_lean"])
+        self.assertEqual(exp["draft_proofs"][0]["author"], "alice")
+        self.assertEqual(exp["draft_proofs"][0]["lean_code"], code)
+
+        with mock.patch.object(teamwork_mod, "run_verifier_detail", return_value={"configured": True, "passed": True}):
+            self.assertFalse(post("bob")["ok"])
+            self.assertTrue(post("alice")["ok"])
+        verified = export_lts_board(pid, self.team_dir)
+        self.assertEqual(len(verified["lts_done_posts"]), 1)
+        self.assertIn("@alice", verified["assembled_lean"])
+        self.assertEqual(verified["draft_proofs"], [])
+
+        plan = load_plan(pid, self.team_dir)
+        plan["lemmas"][0]["lean_code"] += "\n-- changed after verification"
+        save_plan(plan, self.team_dir)
+        self.assertEqual(export_lts_board(pid, self.team_dir)["lts_done_posts"], [])
+
+    def test_teamwork_mixed_export_only_includes_successfully_verified_ratchet(self):
+        pid = "FictionalTeamMixed"
+        draft, final = "lemma draft : 1 = 1 := rfl", "lemma final : 2 = 2 := rfl"
+        create_or_merge_plan(pid, "mixed fixture", lemmas=[
+            {"name": "draft", "statement": ": 1 = 1"}, {"name": "final", "statement": ": 2 = 2"},
+        ], team_dir=self.team_dir)
+        with mock.patch.dict(os.environ, {"LTS_VERIFY_CMD": "", "LTS_REQUIRE_VERIFIER": "0"}):
+            self.assertTrue(post_result(pid, "lemma", "alice", lemma_name="draft", lean_code=draft, team_dir=self.team_dir)["ok"])
+        plan = load_plan(pid, self.team_dir)
+        plan["lemmas"][0].pop("verified_lean_sha256")  # Old plans have no provenance.
+        save_plan(plan, self.team_dir)
+        with mock.patch.object(teamwork_mod, "run_verifier_detail", return_value={"configured": True, "passed": True}):
+            result = record_ratchet(pid, "final", author="bob", sorry_count=0, lean_code=final, team_dir=self.team_dir)
+        self.assertTrue(result["promoted_to_proved"])
+        out = export_lts_board(pid, self.team_dir)
+        self.assertEqual(out["progress"], "1/2 lemmas proved")
+        self.assertEqual(out["lts_done_posts"], [f"DONE: board #2 final\n{final}"])
+        self.assertEqual(out["oma_commands"]["done"], [f"tools/oma.sh done {pid} 2 -"])
+        self.assertIn(final, out["reduction_lean"])
+        self.assertNotIn(draft, out["reduction_lean"])
+        self.assertIn("def H1 : Prop := 1 = 1", out["reduction_lean"])
+        self.assertEqual(out["draft_proofs"][0]["author"], "alice")
 
     def test_mcp_jsonrpc_handshake_and_tools(self):
         init = dispatch_rpc({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {}}, self.db_path, self.team_dir)
@@ -2026,10 +2081,10 @@ The lemma below is prose, not a subgoal.
         self.assertEqual(lemma["lean_code"], clean_code)
 
         exp = export_lts_board("Erdos.Ratchet", team_dir=self.team_dir)
-        self.assertEqual(exp["progress"], "1/1 lemmas proved")
-        self.assertIn("DONE: board #1 aux_bound", exp["lts_done_posts"][0])
-        self.assertIn(clean_code, exp["assembled_lean"])
-        self.assertIn("-- uses board #1 aux_bound · by @agent-1", exp["assembled_lean"])
+        self.assertEqual(exp["progress"], "0/1 lemmas proved")
+        self.assertEqual(exp["lts_done_posts"], [])
+        self.assertEqual(exp["draft_proofs"][0]["lean_code"], clean_code)
+        self.assertEqual(exp["draft_proofs"][0]["author"], "agent-1")
 
     def test_lts_status_sanitizes_solved_array_and_update_notice(self):
         giant_stats = {
