@@ -4274,6 +4274,8 @@ The lemma below is prose, not a subgoal.
             valid = preflight(lean_code="theorem pilot : 1 = 1 := rfl")
             self.assertTrue(valid["passed"])
             self.assertEqual(valid["scope"], "local_preflight")
+            self.assertIs(valid.get("submission_eligibility_checked"), False)
+            self.assertIn("local Lean checks only", valid.get("readiness_note", ""))
             self.assertTrue(any("competing PR" in step for step in valid["checklist"]))
 
     def test_pass2_dual_mode_preflight_zero_clone_and_comparator(self):

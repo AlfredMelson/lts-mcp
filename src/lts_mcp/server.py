@@ -238,7 +238,7 @@ TOOLS: list[dict[str, Any]] = [
     },
     {
         "name": "lts_submit_preflight",
-        "description": "Dual-mode, zero-clone-safe submission preflight (auto/oma/comparator): source-policy lint, Lean 4 import parsing, bloat heuristics, optional official checker hooks (LTS_OMA_LINT_CMD / LTS_BUNDLE_CHECK_CMD), and safe submission instructions." + _UNTRUSTED_HINT,
+        "description": "Run local Lean submission checks (auto/oma/comparator). Does not verify live submission eligibility or check science computation artifacts. Includes source-policy lint and optional checker hooks." + _UNTRUSTED_HINT,
         "annotations": _annot(read_only=True, idempotent=True, open_world=True),
         "inputSchema": {
             "type": "object",
@@ -1301,12 +1301,28 @@ def _run_submit_preflight(
                 errors.append(f"{key} failed: {res.get('error') or env_var}")
 
     ready = len(errors) == 0
+    kernel_result = (official_checks or {}).get("kernel_verify") or {}
+    if not has_kernel_verify_env:
+        kernel_status = "not_configured"
+    elif kernel_result.get("passed") is True:
+        kernel_status = "passed"
+    elif kernel_result.get("passed") is False:
+        kernel_status = "failed"
+    else:
+        kernel_status = "not_run"
     out: dict[str, Any] = {
         "problem_id": pid,
         "mode": effective_mode,
         "scope": "local_preflight",
+        "kernel_check_status": kernel_status,
+        "target_statement_match": "not_attested",
         "passed": ready,
         "ready": ready,
+        "submission_eligibility_checked": False,
+        "readiness_note": (
+            "passed and ready describe local Lean checks only. They do not establish claimability or eligibility to submit. "
+            "A kernel pass verifies the theorem in the supplied file, not that it matches the official target statement."
+        ),
         "errors": errors,
         "warnings": warnings_list,
         "parsed_imports": parsed_imports,
@@ -1315,7 +1331,7 @@ def _run_submit_preflight(
             "Verify the live problem state and check for competing PRs before claiming or submitting.",
             "A local preflight pass is not an official submission verdict; follow the repository's verification workflow.",
             "No sorry, sorryAx, native_decide, #eval, unsafeBaseIO, or skipKernelTC.",
-            "Theorem signature must match OMA.solution / OMA.disproof exactly.",
+            "Use the official checker to verify the exact target statement, even after a local Lean kernel pass.",
             "If using teammates' lemmas from Teamwork Mode, keep `-- uses board #<n> <lemma> · by @<handle>` comments for credit.",
         ],
         "join_url": f"{site}/join",
