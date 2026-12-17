@@ -5,13 +5,16 @@ from __future__ import annotations
 import json
 import sys
 import tempfile
+import time
 import unittest
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 
 from lts_mcp.prior_art import (
+    auto_refresh_mirrors,
     bm25_scores,
+    mirror_status,
     normalize_id,
     parse_erdos_yaml,
     parse_formal_conjectures_dir,
@@ -204,6 +207,42 @@ class PriorArtTests(unittest.TestCase):
     def test_validation(self):
         with self.assertRaises(ValueError):
             prior_art_check(mirror_dir=self.mirror_dir)
+
+    def test_mirror_status_and_auto_refresh_cadence(self):
+        fresh = mirror_status(self.mirror_dir)
+        self.assertFalse(fresh["stale"])
+        self.assertGreater(fresh["records"], 0)
+        self.assertIsNotNone(fresh["age_seconds"])
+
+        skipped = auto_refresh_mirrors(
+            mirror_dir=self.mirror_dir,
+            fetch=lambda url: (_ for _ in ()).throw(AssertionError(f"unexpected fetch {url}")),
+        )
+        self.assertFalse(skipped["refreshed"])
+        self.assertEqual(skipped["reason"], "fresh")
+        self.assertTrue(skipped["ok"])
+
+        path = self.mirror_dir / "mirrors.json"
+        data = json.loads(path.read_text(encoding="utf-8"))
+        data["refreshed_at"] = int(time.time()) - 20 * 86400
+        path.write_text(json.dumps(data), encoding="utf-8")
+        stale = mirror_status(self.mirror_dir)
+        self.assertTrue(stale["stale"])
+        self.assertGreater(stale["age_seconds"], 14 * 86400)
+        check = self.check(source_id="erdos-530")
+        self.assertTrue(any("days old" in note for note in check["notes"]), check["notes"])
+        self.assertTrue(check["mirrors"]["stale"])
+
+        refreshed = auto_refresh_mirrors(mirror_dir=self.mirror_dir, fetch=self.fetch)
+        self.assertTrue(refreshed["refreshed"])
+        self.assertTrue(refreshed["ok"])
+        self.assertFalse(refreshed["status"]["stale"])
+
+        missing = Path(self._tmp.name) / "missing-mirrors"
+        missing_status = mirror_status(missing)
+        self.assertTrue(missing_status["stale"])
+        self.assertFalse(missing_status["exists"])
+        self.assertEqual(missing_status["records"], 0)
 
     def test_tools_registered_in_roles(self):
         names = {t["name"] for t in TOOLS}

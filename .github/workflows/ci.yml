@@ -5,13 +5,20 @@ on:
     branches: [main]
   pull_request:
 
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
 jobs:
   test:
     runs-on: ubuntu-latest
     strategy:
       fail-fast: false
       matrix:
-        python-version: ["3.10", "3.12", "3.14"]
+        python-version: ["3.10", "3.11", "3.12", "3.13", "3.14"]
 
     steps:
       - uses: actions/checkout@v4
@@ -23,3 +30,97 @@ jobs:
 
       - name: Run unit tests (isolated, warnings as errors)
         run: python3 -I -W error -m unittest discover -s tests -v
+
+  lean-verify:
+    runs-on: ubuntu-latest
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Cache pinned Lean toolchain
+        uses: actions/cache@v4
+        with:
+          path: ~/.elan
+          key: elan-${{ runner.os }}-${{ hashFiles('lean-toolchain') }}
+
+      - name: Install pinned Lean toolchain
+        run: bash scripts/install-lean-verifier.sh
+
+      - name: Run real Lean kernel integration tests
+        run: python3 -I -W error -m unittest discover -s tests -p 'test_verifier.py' -v
+
+  lint:
+    runs-on: ubuntu-latest
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install lint and type-check tools
+        run: python3 -m pip install "ruff==0.17.7" "mypy==2.5.0"
+
+      - name: Ruff lint
+        run: ruff check src tests
+
+      - name: Mypy type check
+        run: mypy
+
+      - name: Skills source and bundled copies match
+        run: diff -ru --exclude='__pycache__' skills src/lts_mcp/_skills
+
+  package:
+    runs-on: ubuntu-latest
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Build sdist and wheel
+        run: |
+          python3 -m pip install build
+          python3 -m build
+
+      - name: Install wheel and smoke test
+        run: |
+          python3 -m venv /tmp/lts-venv
+          /tmp/lts-venv/bin/pip install dist/*.whl
+          printf '%s\n' '{"jsonrpc":"2.0","id":1,"method":"tools/list"}' \
+            | /tmp/lts-venv/bin/lts-mcp --role ops > /tmp/tools_out.jsonl
+          LTS_DB=/tmp/lts-smoke.sqlite /tmp/lts-venv/bin/lts-mcp --doctor > /tmp/lts-doctor.json
+          /tmp/lts-venv/bin/lts-lean-verify --help > /dev/null
+          /tmp/lts-venv/bin/lts-mcp --install-skills /tmp/lts-skills > /tmp/lts-skills.json
+          /tmp/lts-venv/bin/python - <<'PY'
+          import json
+          from pathlib import Path
+
+          lines = Path("/tmp/tools_out.jsonl").read_text(encoding="utf-8").strip().splitlines()
+          tools = {t["name"] for t in json.loads(lines[-1])["result"]["tools"]}
+          assert len(tools) == 8, sorted(tools)
+          assert {"lts_status", "lts_sync", "lts_prior_art_refresh"} <= tools, sorted(tools)
+
+          doctor = json.loads(Path("/tmp/lts-doctor.json").read_text(encoding="utf-8"))
+          assert doctor["ok"] is True, doctor
+          assert doctor["schema_ok"] is True, doctor
+          assert doctor["tool_count"] == 27, doctor["tool_count"]
+
+          skill_docs = sorted(Path("/tmp/lts-skills").glob("*/SKILL.md"))
+          assert len(skill_docs) == 5, skill_docs
+          skill_text = (Path("/tmp/lts-skills") / "lefttosolve" / "SKILL.md").read_text(
+              encoding="utf-8"
+          )
+          assert "All 27/27 MCP tools" in skill_text
+          print("wheel smoke test passed:", len(tools), "ops tools,", doctor["tool_count"], "full tools,", len(skill_docs), "skills")
+          PY

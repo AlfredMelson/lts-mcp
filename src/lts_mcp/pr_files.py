@@ -70,9 +70,9 @@ def _inspect(repo: str, number: int, pid: str) -> dict[str, Any]:
 
 def inspect_candidates(repo: str, pid: str, data: dict[str, Any], extra: list[int]) -> dict[str, Any]:
     """A complete inspection applies only to discovered and explicitly supplied PRs."""
-    items, total = data.get("items"), data.get("total_count")
-    valid_items = isinstance(items, list)
-    items = items if valid_items else []
+    raw_items, total = data.get("items"), data.get("total_count")
+    valid_items = isinstance(raw_items, list)
+    items: list[Any] = raw_items if isinstance(raw_items, list) else []
     numbers = [item.get("number") for item in items if isinstance(item, dict)]
     candidates = dict.fromkeys(n for n in numbers if type(n) is int and n > 0)
     complete = (valid_items and type(total) is int and total == len(items) == len(candidates)

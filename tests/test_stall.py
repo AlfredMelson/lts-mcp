@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import sys
 import tempfile
 import unittest
@@ -9,8 +10,14 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 
-from lts_mcp.server import TOOLS, resolve_role_tools
+from lts_mcp.server import TOOLS, dispatch_rpc, resolve_role_tools
 from lts_mcp.stall import assess_session, negative_space, record_attempt, stall_status
+from lts_mcp.teamwork import (
+    claim_lemma,
+    create_or_merge_plan,
+    post_result,
+    record_ratchet,
+)
 
 
 class StallLedgerTests(unittest.TestCase):
@@ -105,6 +112,101 @@ class StallLedgerTests(unittest.TestCase):
         out = assess_session([])
         self.assertEqual(out["recommendation"], "continue")
         self.assertEqual(out["losing_streak"], 0)
+
+    def test_teamwork_dead_end_and_ratchet_feed_stall_and_claim_advisory(self):
+        create_or_merge_plan(
+            "Erdos.StallLink",
+            "link stall",
+            lemmas=[{"name": "L1", "statement": ": True"}],
+            team_dir=self.team_dir,
+        )
+        de = post_result(
+            "Erdos.StallLink",
+            "dead_end",
+            "agent-a",
+            lemma_name="L1",
+            note="simp loops",
+            team_dir=self.team_dir,
+        )
+        self.assertTrue(de["ok"])
+        self.assertIn("stall", de)
+        status = stall_status("Erdos.StallLink", team_dir=self.team_dir)
+        self.assertEqual(status["total_attempts"], 1)
+        self.assertEqual(status["distinct_failed_approaches"], 1)
+        claimed = claim_lemma("Erdos.StallLink", "L1", "agent-b", team_dir=self.team_dir)
+        self.assertTrue(claimed["ok"])
+        self.assertIn("stall", claimed)
+        self.assertEqual(claimed["stall"]["failed_approaches"], 1)
+        self.assertEqual(claimed["stall"]["negative_space_top"][0]["approach"], "simp loops")
+        ratchet = record_ratchet(
+            "Erdos.StallLink",
+            "L1",
+            author="agent-b",
+            sorry_count=1,
+            hypothesis="induction",
+            team_dir=self.team_dir,
+        )
+        self.assertTrue(ratchet["ok"])
+        self.assertIn("stall", ratchet)
+        self.assertEqual(stall_status("Erdos.StallLink", team_dir=self.team_dir)["total_attempts"], 2)
+
+    def test_stall_tools_dispatch_rpc_mcp_smoke(self):
+        db_path = self.team_dir / "corpus.sqlite"
+        recorded = json.loads(
+            dispatch_rpc(
+                {
+                    "jsonrpc": "2.0",
+                    "id": 1,
+                    "method": "tools/call",
+                    "params": {
+                        "name": "lts_stall_record",
+                        "arguments": {
+                            "problem_id": "Erdos.RpcStall",
+                            "agent": "agent-r",
+                            "session_id": "s-r",
+                            "sorry_count": 2,
+                            "approach": "induction",
+                        },
+                    },
+                },
+                db_path,
+                self.team_dir,
+            )["result"]["content"][0]["text"]
+        )
+        self.assertEqual(recorded["losing_streak"], 1)
+        status = json.loads(
+            dispatch_rpc(
+                {
+                    "jsonrpc": "2.0",
+                    "id": 2,
+                    "method": "tools/call",
+                    "params": {
+                        "name": "lts_stall_status",
+                        "arguments": {"problem_id": "Erdos.RpcStall"},
+                    },
+                },
+                db_path,
+                self.team_dir,
+            )["result"]["content"][0]["text"]
+        )
+        self.assertEqual(status["total_attempts"], 1)
+        neg = json.loads(
+            dispatch_rpc(
+                {
+                    "jsonrpc": "2.0",
+                    "id": 3,
+                    "method": "tools/call",
+                    "params": {
+                        "name": "lts_negative_space",
+                        "arguments": {"problem_id": "Erdos.RpcStall", "query": "induction"},
+                    },
+                },
+                db_path,
+                self.team_dir,
+            )["result"]["content"][0]["text"]
+        )
+        self.assertEqual(neg["distinct_approaches"], 1)
+        self.assertEqual(neg["entries"][0]["approach"], "induction")
 
     def test_tools_registered_in_roles(self):
         names = {t["name"] for t in TOOLS}

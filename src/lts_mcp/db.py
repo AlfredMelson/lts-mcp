@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import argparse
 import base64
+
 try:
     import fcntl
 except ImportError:  # pragma: no cover - Windows fallback
@@ -1513,7 +1514,7 @@ def _sync_lock(db_path: Path) -> Iterator[None]:
 
 
 def _summarize_ledger(ledger_doc: dict[str, Any]) -> dict[str, Any]:
-    summary = {
+    summary: dict[str, Any] = {
         k: ledger_doc[k]
         for k in ("latest_merge", "latestMerge", "count", "kinds")
         if k in ledger_doc

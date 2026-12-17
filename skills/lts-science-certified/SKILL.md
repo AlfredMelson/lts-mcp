@@ -35,5 +35,5 @@ Pair **`mcp.science` / sandboxed Python + SymPy (`mpmath` / `fractions.Fraction`
 ## 3. Verification Rules
 
 - **No uncertified floats:** A `float64` simulation output is a heuristic, not a bound. Always convert or enclose into exact `fractions.Fraction` intervals with explicit truncation/discretization error bounds.
-- **Reproducible witness:** Every `lts_team_ratchet` submission must include enough witness data for an independent verifier to reproduce the exact `Fraction` inequality. The tool records witnesses as unverified provenance (`certification_status="reported_unverified"`) unless you configure `LTS_BOUND_VERIFY_CMD` to independently verify them (`"witness_verified"`).
+- **Reproducible witness:** Every `lts_team_ratchet` submission must include enough witness data for an independent verifier to reproduce the exact `Fraction` inequality. The tool records witnesses as unverified provenance (`certification_status="reported_unverified"`) unless you configure `LTS_BOUND_VERIFY_CMD` to independently verify them (`"witness_verified"`); under `LTS_REQUIRE_VERIFIER=1` an unset bound verifier discards the ratchet instead.
 - **Process hygiene:** Run heavy Python/SymPy/verifier subprocesses with `PYTHONUTF8=1` and clean process-group timeouts.

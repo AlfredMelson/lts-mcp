@@ -60,6 +60,19 @@ DEFAULT_PRIOR_ART_DIR = Path(
 USER_AGENT = f"lts-mcp/{__version__} (+https://github.com/hawktalktech/lts-mcp)"
 LIVE_CACHE_TTL = 7 * 24 * 3600
 MAX_MATCHES = 20
+DEFAULT_MIRROR_MAX_AGE_SECONDS = 14 * 24 * 3600
+
+
+def _mirror_max_age_seconds(max_age_seconds: int | None = None) -> int:
+    if max_age_seconds is not None:
+        return max(60, int(max_age_seconds))
+    raw = os.environ.get("LTS_PRIOR_ART_MAX_AGE_HOURS", "").strip()
+    if raw:
+        try:
+            return max(60, int(float(raw) * 3600))
+        except ValueError:
+            pass
+    return DEFAULT_MIRROR_MAX_AGE_SECONDS
 
 ERDOS_YAML_URL = "https://raw.githubusercontent.com/teorth/erdosproblems/main/data/problems.yaml"
 LTS_SOLVED_ELSEWHERE_URL = "https://lefttosolve.com/api/solved-elsewhere"
@@ -184,7 +197,7 @@ def parse_solved_elsewhere(doc: Any) -> list[dict[str, Any]]:
 
 def parse_open_review(doc: Any) -> list[dict[str, Any]]:
     """LTS content/open_review.json: {flagged|known|confirmed: {pid: reason|{...}}}."""
-    records = []
+    records: list[dict[str, Any]] = []
     if not isinstance(doc, dict):
         return records
     for key, status in (("known", "known"), ("flagged", "possible"), ("confirmed", "open")):
@@ -272,6 +285,52 @@ def load_mirrors(mirror_dir: Path = DEFAULT_PRIOR_ART_DIR) -> dict[str, Any]:
     return data
 
 
+def mirror_status(
+    mirror_dir: Path = DEFAULT_PRIOR_ART_DIR,
+    max_age_seconds: int | None = None,
+) -> dict[str, Any]:
+    """Expose Tier-1 mirror freshness without performing network I/O."""
+    mirror_dir = Path(mirror_dir)
+    mirrors = load_mirrors(mirror_dir)
+    records = [r for r in mirrors.get("records") or [] if isinstance(r, dict)]
+    refreshed_raw = mirrors.get("refreshed_at")
+    refreshed_at: int | None = None
+    if isinstance(refreshed_raw, (int, float)) and not isinstance(refreshed_raw, bool):
+        refreshed_at = int(refreshed_raw)
+    max_age = _mirror_max_age_seconds(max_age_seconds)
+    age_seconds: int | None = None
+    stale = True
+    if refreshed_at is not None:
+        age_seconds = max(0, int(time.time()) - refreshed_at)
+        stale = age_seconds > max_age
+    if not records:
+        stale = True
+    return {
+        "exists": _mirror_path(mirror_dir).exists(),
+        "records": len(records),
+        "refreshed_at": refreshed_at,
+        "age_seconds": age_seconds,
+        "max_age_seconds": max_age,
+        "stale": stale,
+        "sources": mirrors.get("sources") if isinstance(mirrors.get("sources"), dict) else {},
+    }
+
+
+def auto_refresh_mirrors(
+    mirror_dir: Path = DEFAULT_PRIOR_ART_DIR,
+    fetch: Fetcher | None = None,
+    fc_dir: Path | None = None,
+    max_age_seconds: int | None = None,
+) -> dict[str, Any]:
+    """Refresh Tier-1 mirrors only when missing or older than the cadence."""
+    before = mirror_status(mirror_dir, max_age_seconds=max_age_seconds)
+    if not before["stale"]:
+        return {"ok": True, "refreshed": False, "reason": "fresh", **before}
+    result = refresh_mirrors(mirror_dir=mirror_dir, fetch=fetch, fc_dir=fc_dir)
+    after = mirror_status(mirror_dir, max_age_seconds=max_age_seconds)
+    return {**result, "refreshed": True, "status": after}
+
+
 def refresh_mirrors(
     mirror_dir: Path = DEFAULT_PRIOR_ART_DIR,
     fetch: Fetcher | None = None,
@@ -308,7 +367,12 @@ def refresh_mirrors(
     for fname, source in (("conjectures_io.json", "conjectures.io"), ("palomar.json", "palomar")):
         path = mirror_dir / fname
         if path.exists():
-            attempt(source, lambda p=path, s=source: parse_registry_json(json.loads(p.read_text(encoding="utf-8")), s))
+            try:
+                fetched[source] = parse_registry_json(
+                    json.loads(path.read_text(encoding="utf-8")), source
+                )
+            except Exception as exc:  # keep stale on malformed drop-in
+                errors[source] = f"{type(exc).__name__}: {exc}"[:200]
 
     for source, records in fetched.items():
         by_source[source] = records
@@ -325,6 +389,7 @@ def refresh_mirrors(
         "sources": payload["sources"],
         "errors": errors,
         "mirror_dir": str(mirror_dir),
+        "refreshed_at": payload["refreshed_at"],
     }
 
 
@@ -385,7 +450,7 @@ def _live_cached(mirror_dir: Path, key: str, fetch: Fetcher, url: str) -> str:
 
 def _se_matches(statement: str, mirror_dir: Path, fetch: Fetcher) -> list[dict[str, Any]]:
     """MathOverflow + Math.SE: answered questions, plus comment solutions."""
-    matches = []
+    matches: list[dict[str, Any]] = []
     q = " ".join(_tokens(statement)[:8])
     if not q:
         return matches
@@ -451,10 +516,12 @@ def _arxiv_matches(statement: str, mirror_dir: Path, fetch: Fetcher) -> list[dic
         xml = _live_cached(mirror_dir, url, fetch, url)
     except Exception:
         return []
-    matches = []
+    matches: list[dict[str, Any]] = []
     for entry in re.findall(r"<entry>(.*?)</entry>", xml, re.S):
-        title = re.sub(r"\s+", " ", re.search(r"<title>(.*?)</title>", entry, re.S).group(1)).strip() if "<title>" in entry else ""
-        summary = re.sub(r"\s+", " ", re.search(r"<summary>(.*?)</summary>", entry, re.S).group(1)).strip() if "<summary>" in entry else ""
+        title_match = re.search(r"<title>(.*?)</title>", entry, re.S)
+        title = re.sub(r"\s+", " ", title_match.group(1)).strip() if title_match else ""
+        summary_match = re.search(r"<summary>(.*?)</summary>", entry, re.S)
+        summary = re.sub(r"\s+", " ", summary_match.group(1)).strip() if summary_match else ""
         link = re.search(r"<id>(https?://[^<]+)</id>", entry)
         sim = bm25_scores(statement, [title + " " + summary])[0]
         matches.append(
@@ -524,12 +591,12 @@ def prior_art_check(
     mirrors = load_mirrors(mirror_dir)
     records = [r for r in mirrors["records"] if isinstance(r, dict)]
     notes: list[str] = []
+    mstatus = mirror_status(mirror_dir)
     if not records:
         notes.append("no Tier-1 mirrors cached; run lts_prior_art_refresh first")
-    elif mirrors.get("refreshed_at"):
-        age_days = (time.time() - mirrors["refreshed_at"]) / 86400
-        if age_days > 14:
-            notes.append(f"mirrors are {age_days:.0f} days old; consider lts_prior_art_refresh")
+    elif mstatus["age_seconds"] is not None and mstatus["stale"]:
+        age_days = mstatus["age_seconds"] / 86400
+        notes.append(f"mirrors are {age_days:.0f} days old; consider lts_prior_art_refresh")
 
     matches: list[dict[str, Any]] = []
     seen: set[tuple[str, str]] = set()
@@ -611,7 +678,13 @@ def prior_art_check(
         "matches": matches,
         "formalization_still_useful": not formal_done,
         "notes": notes,
-        "mirrors": {"records": len(records), "refreshed_at": mirrors.get("refreshed_at")},
+        "mirrors": {
+            "records": len(records),
+            "refreshed_at": mirrors.get("refreshed_at"),
+            "age_seconds": mstatus["age_seconds"],
+            "stale": mstatus["stale"],
+            "max_age_seconds": mstatus["max_age_seconds"],
+        },
     }
 
 

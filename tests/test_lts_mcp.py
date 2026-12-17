@@ -40,7 +40,13 @@ from lts_mcp.db import (
     upsert_graveyard_rows,
     upsert_problems,
 )
-from lts_mcp.server import ROLE_TOOLS, TOOLS, dispatch_rpc, process_line, resolve_role_tools
+from lts_mcp.server import (
+    ROLE_TOOLS,
+    TOOLS,
+    dispatch_rpc,
+    process_line,
+    resolve_role_tools,
+)
 from lts_mcp.teamwork import (
     claim_lemma,
     create_or_merge_plan,
@@ -54,7 +60,12 @@ from lts_mcp.teamwork import (
     render_markdown,
     save_plan,
 )
-from lts_mcp.update import check_for_update, compute_skills_tree_sha, parse_version, run_self_update
+from lts_mcp.update import (
+    check_for_update,
+    compute_skills_tree_sha,
+    parse_version,
+    run_self_update,
+)
 
 
 class LtsMcpTests(unittest.TestCase):
@@ -63,6 +74,21 @@ class LtsMcpTests(unittest.TestCase):
         self.addCleanup(self.tmp.cleanup)
         self.db_path = Path(self.tmp.name) / "corpus.sqlite"
         self.team_dir = Path(self.tmp.name) / "teams"
+        # Keep unit tests isolated from any real ~/.cache/lts-mcp/prior-art mirrors.
+        prior_art_patch = mock.patch.object(
+            server_mod,
+            "prior_art_check",
+            return_value={
+                "ok": True,
+                "collision": "none",
+                "matches": [],
+                "formalization_still_useful": True,
+                "notes": [],
+                "mirrors": {"records": 0, "refreshed_at": None, "stale": True},
+            },
+        )
+        prior_art_patch.start()
+        self.addCleanup(prior_art_patch.stop)
 
     def test_sqlite_fts_and_review_filters(self):
         items = [
@@ -749,6 +775,8 @@ The lemma below is prose, not a subgoal.
         step = {"id": pid, "kind": "step", "reduction": parent, "title": "Child"}
         with closing(connect(self.db_path)) as conn:
             upsert_problems(conn, [step])
+            conn.execute("INSERT OR REPLACE INTO meta(key, value) VALUES('last_sync', ?)", (str(int(time.time())),))
+            conn.commit()
 
         def get(url, timeout):
             if "/api/problems/" in url:
@@ -2500,6 +2528,8 @@ The lemma below is prose, not a subgoal.
             )
             db_mod.apply_review_maps(conn, open_review={"flagged": {"Erdos.102": "unfaithful"}})
             db_mod.apply_solved_elsewhere(conn, {"reports": {"Erdos.104": {"url": "https://example.org/paper"}}})
+            conn.execute("INSERT OR REPLACE INTO meta(key, value) VALUES('last_sync', ?)", (str(int(time.time())),))
+            conn.commit()
 
         # Create a team plan for Erdos.101
         dispatch_rpc(
@@ -2655,6 +2685,368 @@ The lemma below is prose, not a subgoal.
         for role_name in ("reviewer", "team"):
             self.assertNotIn("lts_triage_batch", ROLE_TOOLS[role_name])
 
+    def test_triage_batch_stale_index_gate_and_verify_live(self):
+        with closing(connect(self.db_path)) as conn:
+            upsert_problems(
+                conn,
+                [{"id": "Erdos.500", "title": "Live check", "source": "Erdos", "kind": "open", "fields": []}],
+            )
+
+        # Fresh index without live verification is clean.
+        with closing(connect(self.db_path)) as conn:
+            conn.execute(
+                "INSERT OR REPLACE INTO meta(key, value) VALUES('last_sync', ?)",
+                (str(int(time.time()) - 60),),
+            )
+            conn.commit()
+        with mock.patch.object(server_mod, "http_get_json_conditional", side_effect=AssertionError("no PR check")):
+            res = json.loads(
+                dispatch_rpc(
+                    {
+                        "jsonrpc": "2.0",
+                        "id": 226,
+                        "method": "tools/call",
+                        "params": {
+                            "name": "lts_triage_batch",
+                            "arguments": {"problem_ids": ["Erdos.500"], "check_prs": False},
+                        },
+                    },
+                    self.db_path,
+                    self.team_dir,
+                )["result"]["content"][0]["text"]
+            )
+        self.assertTrue(res["index"]["fresh"])
+        self.assertEqual(res["items"][0]["blocked_reasons"], ["step0_unverified_skipped"])
+
+        # Stale index blocks with index_stale even when local flags are clean.
+        with closing(connect(self.db_path)) as conn:
+            conn.execute(
+                "INSERT OR REPLACE INTO meta(key, value) VALUES('last_sync', ?)",
+                (str(int(time.time()) - 100),),
+            )
+            conn.commit()
+        with mock.patch.object(server_mod, "http_get_json_conditional", side_effect=AssertionError("no PR check")):
+            stale_res = json.loads(
+                dispatch_rpc(
+                    {
+                        "jsonrpc": "2.0",
+                        "id": 227,
+                        "method": "tools/call",
+                        "params": {
+                            "name": "lts_triage_batch",
+                            "arguments": {
+                                "problem_ids": ["Erdos.500"],
+                                "check_prs": False,
+                                "max_index_age_seconds": 30,
+                            },
+                        },
+                    },
+                    self.db_path,
+                    self.team_dir,
+                )["result"]["content"][0]["text"]
+            )
+        self.assertFalse(stale_res["index"]["fresh"])
+        self.assertIn("index_warning", stale_res)
+        self.assertFalse(stale_res["items"][0]["safe_to_attempt"])
+        self.assertIn("index_stale", stale_res["items"][0]["blocked_reasons"])
+
+        # Optional live verification fails closed on live solved state and reports status.
+        with closing(connect(self.db_path)) as conn:
+            conn.execute(
+                "INSERT OR REPLACE INTO meta(key, value) VALUES('last_sync', ?)",
+                (str(int(time.time())),),
+            )
+            conn.commit()
+
+        def fake_live(url: str, timeout: float = 10.0):
+            self.assertTrue(url.endswith("/api/problems/Erdos.500"))
+            return {"id": "Erdos.500", "solved": True, "liveAgents": 0}
+
+        with mock.patch.object(server_mod, "http_get_json", side_effect=fake_live):
+            live_res = json.loads(
+                dispatch_rpc(
+                    {
+                        "jsonrpc": "2.0",
+                        "id": 228,
+                        "method": "tools/call",
+                        "params": {
+                            "name": "lts_triage_batch",
+                            "arguments": {
+                                "problem_ids": ["Erdos.500"],
+                                "check_prs": False,
+                                "verify_live": True,
+                            },
+                        },
+                    },
+                    self.db_path,
+                    self.team_dir,
+                )["result"]["content"][0]["text"]
+            )
+        item = live_res["items"][0]
+        self.assertEqual(item["live_status"], "ok")
+        self.assertFalse(item["safe_to_attempt"])
+        self.assertIn("solved", item["blocked_reasons"])
+        self.assertIn("step0_unverified_skipped", item["blocked_reasons"])
+
+    def test_lts_status_runtime_health_warnings_and_schema_mismatch(self):
+        with closing(connect(self.db_path)) as conn:
+            conn.execute(
+                "INSERT OR REPLACE INTO meta(key, value) VALUES('last_sync', ?)",
+                (str(int(time.time()) - 30000),),
+            )
+            conn.commit()
+        stale_pa = {
+            "exists": True,
+            "records": 10,
+            "refreshed_at": 1,
+            "age_seconds": 999999,
+            "max_age_seconds": 1209600,
+            "stale": True,
+            "sources": {},
+        }
+        no_hooks = {
+            "LTS_VERIFY_CMD": "",
+            "LTS_BOUND_VERIFY_CMD": "",
+            "LTS_OMA_LINT_CMD": "",
+            "LTS_BUNDLE_CHECK_CMD": "",
+        }
+        with (
+            mock.patch.object(server_mod, "mirror_status", return_value=stale_pa),
+            mock.patch.dict(os.environ, no_hooks, clear=False),
+        ):
+            stale_res = dispatch_rpc(
+                {
+                    "jsonrpc": "2.0",
+                    "id": 235,
+                    "method": "tools/call",
+                    "params": {"name": "lts_status", "arguments": {"live": False}},
+                },
+                self.db_path,
+                self.team_dir,
+            )
+        stale_out = json.loads(stale_res["result"]["content"][0]["text"])
+        self.assertFalse(stale_out["health"]["ok"])
+        self.assertEqual(stale_out["warnings"], stale_out["health"]["warnings"])
+        self.assertTrue(any(w.startswith("index_stale:") for w in stale_out["warnings"]))
+        self.assertTrue(any(w.startswith("prior_art_stale:") for w in stale_out["warnings"]))
+        self.assertTrue(any(w.startswith("verifier_unconfigured:") for w in stale_out["warnings"]))
+        self.assertTrue(any(w.startswith("bound_verifier_unconfigured:") for w in stale_out["warnings"]))
+        self.assertFalse(stale_out["health"]["index"]["fresh"])
+        self.assertTrue(stale_out["health"]["schema_ok"])
+
+        with closing(connect(self.db_path)) as conn:
+            conn.execute(
+                "INSERT OR REPLACE INTO meta(key, value) VALUES('last_sync', ?)",
+                (str(int(time.time())),),
+            )
+            conn.commit()
+        fresh_pa = {
+            "exists": True,
+            "records": 10,
+            "refreshed_at": int(time.time()),
+            "age_seconds": 1,
+            "max_age_seconds": 1209600,
+            "stale": False,
+            "sources": {},
+        }
+        hooks = {
+            "LTS_VERIFY_CMD": "true",
+            "LTS_BOUND_VERIFY_CMD": "true",
+            "LTS_OMA_LINT_CMD": "true",
+            "LTS_BUNDLE_CHECK_CMD": "true",
+        }
+        with (
+            mock.patch.object(server_mod, "mirror_status", return_value=fresh_pa),
+            mock.patch.dict(os.environ, hooks, clear=False),
+        ):
+            fresh_res = dispatch_rpc(
+                {
+                    "jsonrpc": "2.0",
+                    "id": 236,
+                    "method": "tools/call",
+                    "params": {"name": "lts_status", "arguments": {"live": False}},
+                },
+                self.db_path,
+                self.team_dir,
+            )
+        fresh_out = json.loads(fresh_res["result"]["content"][0]["text"])
+        self.assertTrue(fresh_out["health"]["ok"], fresh_out["health"])
+        self.assertEqual(fresh_out["warnings"], [])
+        self.assertTrue(fresh_out["health"]["index"]["fresh"])
+        self.assertTrue(fresh_out["health"]["prior_art_stale"] is False)
+
+        with closing(connect(self.db_path)) as conn:
+            conn.execute("PRAGMA user_version = 99")
+            conn.commit()
+        with (
+            mock.patch.object(server_mod, "mirror_status", return_value=fresh_pa),
+            mock.patch.dict(os.environ, hooks, clear=False),
+        ):
+            schema_res = dispatch_rpc(
+                {
+                    "jsonrpc": "2.0",
+                    "id": 237,
+                    "method": "tools/call",
+                    "params": {"name": "lts_status", "arguments": {"live": False}},
+                },
+                self.db_path,
+                self.team_dir,
+            )
+        schema_out = json.loads(schema_res["result"]["content"][0]["text"])
+        self.assertFalse(schema_out["health"]["schema_ok"])
+        self.assertEqual(schema_out["health"]["schema_version"], 99)
+        self.assertTrue(any(w.startswith("schema_mismatch:") for w in schema_out["warnings"]))
+
+    def test_status_exposes_prior_art_age_and_sync_auto_refreshes(self):
+        mirror = {
+            "exists": True,
+            "records": 42,
+            "refreshed_at": int(time.time()) - 3600,
+            "age_seconds": 3600,
+            "max_age_seconds": 14 * 86400,
+            "stale": False,
+            "sources": {"erdosproblems": 42},
+        }
+        with mock.patch.object(server_mod, "mirror_status", return_value=mirror):
+            status_res = dispatch_rpc(
+                {
+                    "jsonrpc": "2.0",
+                    "id": 231,
+                    "method": "tools/call",
+                    "params": {"name": "lts_status", "arguments": {"live": False}},
+                },
+                self.db_path,
+                self.team_dir,
+            )
+        status_out = json.loads(status_res["result"]["content"][0]["text"])
+        self.assertEqual(status_out["prior_art"], mirror)
+
+        calls: list[str] = []
+
+        def fake_sync(**kwargs):
+            calls.append("sync")
+            return {"ok": True, "synced_items": 1, "db_path": str(self.db_path)}
+
+        def fake_auto_refresh(*args, **kwargs):
+            calls.append("auto_refresh")
+            return {"ok": True, "refreshed": True, "records": 60}
+
+        with (
+            mock.patch.object(server_mod, "sync_corpus", side_effect=fake_sync),
+            mock.patch.object(server_mod, "auto_refresh_mirrors", side_effect=fake_auto_refresh),
+        ):
+            sync_no = dispatch_rpc(
+                {
+                    "jsonrpc": "2.0",
+                    "id": 232,
+                    "method": "tools/call",
+                    "params": {"name": "lts_sync", "arguments": {"max_pages": 0}},
+                },
+                self.db_path,
+                self.team_dir,
+            )
+            sync_no_out = json.loads(sync_no["result"]["content"][0]["text"])
+            self.assertNotIn("prior_art", sync_no_out)
+            self.assertEqual(calls, ["sync"])
+
+            sync_yes = dispatch_rpc(
+                {
+                    "jsonrpc": "2.0",
+                    "id": 233,
+                    "method": "tools/call",
+                    "params": {
+                        "name": "lts_sync",
+                        "arguments": {"max_pages": 0, "refresh_prior_art": True},
+                    },
+                },
+                self.db_path,
+                self.team_dir,
+            )
+            sync_yes_out = json.loads(sync_yes["result"]["content"][0]["text"])
+            self.assertTrue(sync_yes_out["prior_art"]["refreshed"])
+            self.assertEqual(calls, ["sync", "sync", "auto_refresh"])
+
+            with mock.patch.dict(os.environ, {"LTS_PRIOR_ART_AUTO_REFRESH": "1"}):
+                sync_env = dispatch_rpc(
+                    {
+                        "jsonrpc": "2.0",
+                        "id": 234,
+                        "method": "tools/call",
+                        "params": {"name": "lts_sync", "arguments": {"max_pages": 0}},
+                    },
+                    self.db_path,
+                    self.team_dir,
+                )
+            sync_env_out = json.loads(sync_env["result"]["content"][0]["text"])
+            self.assertTrue(sync_env_out["prior_art"]["refreshed"])
+            self.assertEqual(calls, ["sync", "sync", "auto_refresh", "sync", "auto_refresh"])
+
+    def test_problem_state_and_triage_surface_prior_art_confirmed(self):
+        with closing(connect(self.db_path)) as conn:
+            upsert_problems(
+                conn,
+                [{"id": "erdos-530", "title": "Sidon sets", "excerpt": "maximal sidon sets", "kind": "open", "fields": []}],
+            )
+            conn.execute(
+                "INSERT OR REPLACE INTO meta(key, value) VALUES('last_sync', ?)",
+                (str(int(time.time())),),
+            )
+            conn.commit()
+        fake_verdict = {
+            "ok": True,
+            "collision": "confirmed",
+            "formalization_still_useful": False,
+            "matches": [
+                {
+                    "source": "conjectures.io",
+                    "id": "erdos-530",
+                    "status": "certified",
+                    "url": "https://conjectures.io/problems/erdos-530",
+                    "similarity": 1.0,
+                }
+            ],
+            "notes": [],
+        }
+        with mock.patch.object(server_mod, "prior_art_check", return_value=fake_verdict):
+            state = json.loads(
+                dispatch_rpc(
+                    {
+                        "jsonrpc": "2.0",
+                        "id": 229,
+                        "method": "tools/call",
+                        "params": {
+                            "name": "lts_problem_state",
+                            "arguments": {"problem_id": "erdos-530", "live": False},
+                        },
+                    },
+                    self.db_path,
+                    self.team_dir,
+                )["result"]["content"][0]["text"]
+            )
+            batch = json.loads(
+                dispatch_rpc(
+                    {
+                        "jsonrpc": "2.0",
+                        "id": 230,
+                        "method": "tools/call",
+                        "params": {
+                            "name": "lts_triage_batch",
+                            "arguments": {"problem_ids": ["erdos-530"], "check_prs": False},
+                        },
+                    },
+                    self.db_path,
+                    self.team_dir,
+                )["result"]["content"][0]["text"]
+            )
+        self.assertEqual(state["prior_art"]["collision"], "confirmed")
+        self.assertFalse(state["safe_to_attempt"])
+        self.assertIn("prior_art_confirmed", state["blocked_reasons"])
+        self.assertIn("prior_art_warning", state)
+        item = batch["items"][0]
+        self.assertEqual(item["prior_art"]["collision"], "confirmed")
+        self.assertFalse(item["safe_to_attempt"])
+        self.assertIn("prior_art_confirmed", item["blocked_reasons"])
+
     def test_step0_overflow_split_cache_etag_304_and_github_bearer_auth(self):
         with closing(connect(self.db_path)) as conn:
             upsert_problems(
@@ -2665,6 +3057,8 @@ The lemma below is prose, not a subgoal.
                     {"id": "Erdos.clean2", "title": "Clean 2", "kind": "open"},
                 ],
             )
+            conn.execute("INSERT OR REPLACE INTO meta(key, value) VALUES('last_sync', ?)", (str(int(time.time())),))
+            conn.commit()
 
         seen_queries: list[tuple[str, str | None]] = []
 
@@ -3609,6 +4003,7 @@ The lemma below is prose, not a subgoal.
                 VALUES ('Erdos.88', 5, 4, 1, 0, 0, '2026-01-01')
                 """
             )
+            conn.execute("INSERT OR REPLACE INTO meta(key, value) VALUES('last_sync', ?)", (str(int(time.time())),))
             conn.commit()
 
         # 1. lts_status reports degraded_desk=True on offline- lease + graveyard_count
@@ -4339,6 +4734,8 @@ The lemma below is prose, not a subgoal.
     def test_step0_fails_closed_when_live_or_pr_check_skipped(self):
         with closing(connect(self.db_path)) as conn:
             upsert_problems(conn, [{"id": "P.Skip", "title": "Skip", "source": "S", "kind": "open", "fields": []}])
+            conn.execute("INSERT OR REPLACE INTO meta(key, value) VALUES('last_sync', ?)", (str(int(time.time())),))
+            conn.commit()
 
         with mock.patch.object(server_mod, "http_get_json", side_effect=AssertionError("must not call network")):
             r_state = dispatch_rpc(
@@ -4682,6 +5079,8 @@ The lemma below is prose, not a subgoal.
         stats_calls: list[str | None] = []
 
         def fake_status_cond(url: str, etag: str | None = None, timeout: float = 10.0):
+            if not url.endswith("/api/stats"):
+                return {"latest_merge": "2026-12-15T19:30:00Z", "count": 5}, None, False
             stats_calls.append(etag)
             if etag == '"stats-v1"':
                 return None, etag, True
@@ -5283,6 +5682,156 @@ The lemma below is prose, not a subgoal.
             self.assertIn("symlink", sym_res["error"])
             self.assertFalse((outside / "SKILL.md").exists())
 
+    def test_all_tool_handlers_dispatch_smoke_without_python_errors(self):
+        tool_args: dict[str, dict[str, object]] = {
+            "lts_status": {"live": False},
+            "lts_sync": {"max_pages": 0},
+            "lts_refresh_live": {},
+            "lts_find_problems": {},
+            "lts_problem_state": {"problem_id": "erdos-530", "live": False},
+            "lts_submit_preflight": {"problem_id": "erdos-530"},
+            "lts_check_competing_prs": {"problem_id": "erdos-530"},
+            "lts_triage_batch": {"problem_ids": ["erdos-530"], "check_prs": False},
+            "lts_science_problems": {"domain": "physics"},
+            "lts_team_create_plan": {
+                "problem_id": "Smoke.1",
+                "strategy": "smoke plan",
+                "lemmas": [{"name": "L1", "statement": ": True"}],
+            },
+            "lts_team_status": {"problem_id": "Smoke.1"},
+            "lts_team_claim_lemma": {
+                "problem_id": "Smoke.1",
+                "lemma_name": "L1",
+                "agent_id": "agent-smoke",
+            },
+            "lts_team_post_result": {
+                "problem_id": "Smoke.1",
+                "kind": "dead_end",
+                "author": "agent-smoke",
+                "lemma_name": "L1",
+                "note": "smoke dead end",
+            },
+            "lts_team_ratchet": {
+                "problem_id": "Smoke.1",
+                "lemma_name": "L1",
+                "author": "agent-smoke",
+                "sorry_count": 1,
+                "hypothesis": "smoke hypothesis",
+            },
+            "lts_team_export_plan": {"problem_id": "Smoke.1"},
+            "lts_stall_record": {
+                "problem_id": "Smoke.1",
+                "agent": "agent-smoke",
+                "session_id": "s-smoke",
+                "sorry_count": 1,
+                "approach": "smoke approach",
+            },
+            "lts_stall_status": {"problem_id": "Smoke.1"},
+            "lts_negative_space": {"problem_id": "Smoke.1"},
+            "lts_prior_art_check": {"source_id": "erdos-530", "live": False},
+            "lts_prior_art_refresh": {},
+            "lts_wiki_search": {"query": "Nat.add"},
+            "lts_wiki_decl": {"decl_id": 1},
+            "lts_wiki_frontier": {},
+            "lts_wiki_unlocks": {"state": "next", "include_reuse": True},
+            "lts_wiki_dossier": {"problem_id": "Smoke.1"},
+            "lts_review_next": {"include_live": False},
+            "lts_ci_snapshot": {},
+        }
+        self.assertEqual(set(tool_args), {tool["name"] for tool in TOOLS})
+
+        fake_prior_art = {
+            "ok": True,
+            "collision": "none",
+            "matches": [],
+            "formalization_still_useful": True,
+            "notes": [],
+            "mirrors": {"records": 0, "refreshed_at": None, "stale": True},
+        }
+        wiki_payload = {"id": 1, "hits": [], "items": [], "candidates": []}
+        with (
+            mock.patch.object(server_mod, "sync_corpus", return_value={"ok": True, "synced_items": 0}),
+            mock.patch.object(server_mod, "refresh_fast", return_value={"ok": True}),
+            mock.patch.object(server_mod, "_run_submit_preflight", return_value={"ok": True}),
+            mock.patch.object(
+                server_mod,
+                "_search_github_prs",
+                return_value={"ok": True, "data": {"items": [], "total_count": 0}},
+            ),
+            mock.patch.object(server_mod, "http_get_json", return_value={"problems": []}),
+            mock.patch.object(server_mod, "prior_art_check", return_value=fake_prior_art),
+            mock.patch.object(server_mod, "refresh_mirrors", return_value={"ok": True}),
+            mock.patch.object(server_mod, "_wiki_get_json", return_value=(wiki_payload, None)),
+            mock.patch.object(server_mod, "fetch_wiki_dossier", return_value={"ok": True}),
+            mock.patch.object(server_mod, "_run_ci_snapshot", return_value={"ok": True}),
+            mock.patch.object(
+                server_mod,
+                "mirror_status",
+                return_value={"records": 1, "refreshed_at": int(time.time()), "stale": False},
+            ),
+        ):
+            for idx, tool in enumerate(TOOLS):
+                name = tool["name"]
+                resp = dispatch_rpc(
+                    {
+                        "jsonrpc": "2.0",
+                        "id": 1500 + idx,
+                        "method": "tools/call",
+                        "params": {"name": name, "arguments": tool_args[name]},
+                    },
+                    self.db_path,
+                    self.team_dir,
+                )
+                self.assertIsNotNone(resp)
+                assert resp is not None
+                result = resp["result"]
+                text = result["content"][0]["text"]
+                self.assertNotIn("isError", result, f"{name} failed: {text}")
+                for bad in ("NameError", "AttributeError", "KeyError", "UnboundLocalError", "ImportError", "Traceback"):
+                    self.assertNotIn(bad, text, f"{name} leaked {bad}: {text}")
+                json.loads(text)
+
+    def test_docs_and_skills_match_tool_catalog_and_role_counts(self):
+        repo = Path(__file__).resolve().parents[1]
+        readme = (repo / "README.md").read_text(encoding="utf-8")
+        skill_paths = [
+            repo / "skills" / "lefttosolve" / "SKILL.md",
+            repo / "src" / "lts_mcp" / "_skills" / "lefttosolve" / "SKILL.md",
+        ]
+        skill_texts = [p.read_text(encoding="utf-8") for p in skill_paths]
+        self.assertEqual(skill_texts[0], skill_texts[1])
+
+        tool_names = {tool["name"] for tool in TOOLS}
+        self.assertIn(f"All {len(TOOLS)}/{len(TOOLS)} MCP tools", skill_texts[0])
+        self.assertIn(f"{len(TOOLS)}-Tool Inventory", readme)
+        for name in tool_names:
+            self.assertIn(name, readme)
+            self.assertIn(name, skill_texts[0])
+        for doc_name, text in [("README.md", readme), *[(str(p), t) for p, t in zip(skill_paths, skill_texts)]]:
+            for term in ("index_stale", "verify_live", "prior_art_confirmed", "stall"):
+                self.assertIn(term, text, f"{term} missing from {doc_name}")
+            self.assertNotIn("All 22/22", text, doc_name)
+        self.assertNotIn("~/.cache/lts-mcp/team`", readme)
+        self.assertNotIn("~/.cache/lts-mcp/team)", readme)
+
+        expected_counts = {role: len(names) for role, names in ROLE_TOOLS.items()}
+        expected_counts["full"] = len(TOOLS)
+        lines = readme.splitlines()
+        for role, count in expected_counts.items():
+            prefix = f"| `{role}`"
+            rows = [line for line in lines if line.startswith(prefix)]
+            self.assertTrue(rows, f"missing role row for {role}")
+            self.assertIn(f"| {count} |", rows[0], f"stale count for {role}: {rows[0]}")
+
+        def skill_tree(directory: Path) -> dict[str, bytes]:
+            return {
+                str(path.relative_to(directory)): path.read_bytes()
+                for path in sorted(directory.glob("*/SKILL.md"))
+            }
+
+        self.assertEqual(skill_tree(repo / "skills"), skill_tree(repo / "src" / "lts_mcp" / "_skills"))
+        self.assertIn(f"all {len(TOOLS)} tools", server_mod.MCP_INSTRUCTIONS)
+
     def test_initialize_instructions_covers_mandatory_invariants(self):
         init = dispatch_rpc({"jsonrpc": "2.0", "id": 801, "method": "initialize", "params": {}}, self.db_path, self.team_dir)
         instructions = init["result"].get("instructions")
@@ -5371,6 +5920,26 @@ The lemma below is prose, not a subgoal.
         self.assertEqual(fresh_doc["live_cache_entries"], 0)
         self.assertIs(fresh_doc["github_token_configured"], False)
         self.assertFalse(missing_db.exists())
+
+    def test_cli_doctor_flags_stale_schema_and_missing_cache_table(self):
+        # Simulate a DB left at schema v6 by an older running MCP server.
+        with closing(sqlite3.connect(str(self.db_path))) as conn:
+            conn.execute("PRAGMA user_version = 6")
+            conn.commit()
+
+        stdout_buf = io.StringIO()
+        with (
+            mock.patch.dict(os.environ, {"LTS_DB": str(self.db_path)}, clear=False),
+            mock.patch("sys.stdout", stdout_buf),
+        ):
+            rc = server_mod.main(["--doctor"])
+        doc = json.loads(stdout_buf.getvalue())
+        self.assertEqual(rc, 1)
+        self.assertFalse(doc["ok"])
+        self.assertFalse(doc["schema_ok"])
+        self.assertEqual(doc["schema_version"], 6)
+        self.assertEqual(doc["schema_version_expected"], db_mod.SCHEMA_VERSION)
+        self.assertTrue(any(w.startswith("schema_mismatch:") for w in doc["warnings"]))
 
     def test_proxy_env_parsing_no_proxy_and_connect_tunnel(self):
         env = {

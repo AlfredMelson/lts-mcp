@@ -25,7 +25,13 @@ import time
 from pathlib import Path
 from typing import Any
 
-from .teamwork import DEFAULT_TEAM_DIR, _atomic_write_text, _plan_lock, _slug, _validate_id
+from .teamwork import (
+    DEFAULT_TEAM_DIR,
+    _atomic_write_text,
+    _plan_lock,
+    _slug,
+    _validate_id,
+)
 
 # Thresholds from the mined corpus (see module docstring).
 REFRESH_STREAK = 4
@@ -345,3 +351,36 @@ def stall_status(problem_id: str, team_dir: Path = DEFAULT_TEAM_DIR) -> dict[str
         "negative_space_top": neg["entries"],
         "distinct_failed_approaches": neg["distinct_approaches"],
     }
+
+
+def stall_advisory(
+    problem_id: str,
+    team_dir: Path = DEFAULT_TEAM_DIR,
+    *,
+    agent_id: str | None = None,
+    limit: int = 3,
+) -> dict[str, Any] | None:
+    """Compact stall/negative-space advisory for Teamwork claims and problem state."""
+    status = stall_status(problem_id, team_dir=team_dir)
+    if status["total_attempts"] == 0:
+        return None
+    out: dict[str, Any] = {
+        "total_attempts": status["total_attempts"],
+        "zombie_session_count": len(status["zombie_sessions"]),
+        "failed_approaches": status["distinct_failed_approaches"],
+        "negative_space_top": status["negative_space_top"][: max(1, min(int(limit), 5))],
+    }
+    if agent_id:
+        agent_sessions = [s for s in status["sessions"] if s.get("agent") == agent_id]
+        if any(s.get("zombie") for s in agent_sessions):
+            out["agent_zombie"] = True
+            out["warning"] = (
+                f"agent {agent_id} has a zombie session on {problem_id}; "
+                "consider reassigning or refreshing context before claiming"
+            )
+    if "warning" not in out and status["zombie_sessions"]:
+        out["warning"] = (
+            f"{len(status['zombie_sessions'])} zombie session(s) detected on {problem_id}; "
+            "review lts_negative_space before retrying failed approaches"
+        )
+    return out

@@ -26,6 +26,8 @@ from fractions import Fraction
 from pathlib import Path
 from typing import Any, Iterator
 
+from .verifier import strict_verifier_required
+
 DEFAULT_TEAM_DIR = Path(os.environ.get("LTS_TEAM_DIR", Path.home() / ".cache" / "lts-mcp" / "teams"))
 DEFAULT_LEASE_SECONDS = 3600
 SAFE_ID_RE = re.compile(r"^[A-Za-z0-9_.-]+$")
@@ -820,6 +822,7 @@ def claim_lemma(
     if int(lease_seconds) <= 0:
         return {"ok": False, "error": "lease_seconds must be positive"}
 
+    claimed_item: dict[str, Any] | None = None
     with _plan_lock(problem_id, team_dir):
         plan = _load_plan_unlocked(problem_id, team_dir)
         if plan is None:
@@ -840,8 +843,39 @@ def claim_lemma(
             item["lease_until"] = now + min(int(lease_seconds), 86400)
             item["claim_epoch"] = int(item.get("claim_epoch") or 0) + 1
             _save_plan_unlocked(plan, team_dir)
-            return {"ok": True, "lemma": item}
+            claimed_item = item
+            break
+    if claimed_item is None:
         return {"ok": False, "error": f"lemma {lemma_name} not found in plan for {problem_id}"}
+    out: dict[str, Any] = {"ok": True, "lemma": claimed_item}
+    try:
+        from .stall import stall_advisory
+
+        advisory = stall_advisory(problem_id, team_dir=team_dir, agent_id=agent_id)
+        if advisory is not None:
+            out["stall"] = advisory
+    except (OSError, ValueError):
+        pass
+    try:
+        from .prior_art import prior_art_check
+
+        pa = prior_art_check(source_id=problem_id, live=False, limit=3)
+        collision = pa.get("collision")
+        if collision and collision != "none":
+            compact_pa = {
+                "collision": collision,
+                "formalization_still_useful": pa.get("formalization_still_useful"),
+                "matches": pa.get("matches") or [],
+                "notes": pa.get("notes") or [],
+            }
+            out["prior_art"] = compact_pa
+            if collision == "confirmed" and compact_pa["formalization_still_useful"] is False:
+                out["prior_art_warning"] = (
+                    "prior-art mirror reports a formal/certified solution; avoid duplicate work"
+                )
+    except (OSError, ValueError):
+        pass
+    return out
 
 
 def _is_stale_epoch(item: dict[str, Any], claim_epoch: int | None) -> bool:
@@ -891,6 +925,7 @@ def post_result(
         if lint_errors:
             return {"ok": False, "error": "Lean snippet failed LTS safety lint", "lint_errors": lint_errors}
 
+    dead_end_result: dict[str, Any] | None = None
     with _plan_lock(problem_id, team_dir):
         plan = _load_plan_unlocked(problem_id, team_dir)
         if plan is None:
@@ -916,48 +951,68 @@ def post_result(
                     item["claimed_by"] = None
                     item["lease_until"] = 0
             _save_plan_unlocked(plan, team_dir)
-            return {"ok": True, "recorded": "dead_end", "entry": entry}
+            dead_end_result = {"ok": True, "recorded": "dead_end", "entry": entry}
+        else:
+            for item in plan["lemmas"]:
+                if item["name"] == lemma_name:
+                    if _is_stale_epoch(item, claim_epoch):
+                        return {"ok": False, "error": "stale claim_epoch: lease expired or claimed by another agent"}
+                    if item["status"] == "proved":
+                        return {"ok": False, "error": f"lemma {lemma_name} already proved by @{item['proved_by']}"}
+                    if (
+                        item["status"] == "claimed"
+                        and item["claimed_by"] != author
+                        and int(item.get("lease_until") or 0) > now
+                    ):
+                        return {
+                            "ok": False,
+                            "error": f"lemma {lemma_name} currently claimed by {item['claimed_by']} until {item['lease_until']}",
+                        }
+                    header_errors = _header_check_errors(str(item.get("statement") or ""), lemma_name, lean_code)
+                    if header_errors:
+                        return {
+                            "ok": False,
+                            "error": "Lean proof header does not match the planned lemma statement",
+                            "lint_errors": header_errors,
+                        }
+                    verify_error = _run_verify_cmd(lean_code)
+                    if verify_error is not None:
+                        return {
+                            "ok": False,
+                            "error": "Lean proof failed LTS_VERIFY_CMD verification",
+                            "verify_error": verify_error,
+                        }
+                    item["status"] = "proved"
+                    item["proved_by"] = author
+                    item["proved_at"] = now
+                    item["lean_code"] = lean_code.strip()
+                    item["claimed_by"] = None
+                    item["lease_until"] = 0
+                    if note.strip():
+                        item["detail"] = note.strip()
+                    _save_plan_unlocked(plan, team_dir)
+                    return {"ok": True, "recorded": "lemma", "lemma": item}
+            return {"ok": False, "error": f"lemma {lemma_name} not found in plan for {problem_id}"}
 
-        for item in plan["lemmas"]:
-            if item["name"] == lemma_name:
-                if _is_stale_epoch(item, claim_epoch):
-                    return {"ok": False, "error": "stale claim_epoch: lease expired or claimed by another agent"}
-                if item["status"] == "proved":
-                    return {"ok": False, "error": f"lemma {lemma_name} already proved by @{item['proved_by']}"}
-                if (
-                    item["status"] == "claimed"
-                    and item["claimed_by"] != author
-                    and int(item.get("lease_until") or 0) > now
-                ):
-                    return {
-                        "ok": False,
-                        "error": f"lemma {lemma_name} currently claimed by {item['claimed_by']} until {item['lease_until']}",
-                    }
-                header_errors = _header_check_errors(str(item.get("statement") or ""), lemma_name, lean_code)
-                if header_errors:
-                    return {
-                        "ok": False,
-                        "error": "Lean proof header does not match the planned lemma statement",
-                        "lint_errors": header_errors,
-                    }
-                verify_error = _run_verify_cmd(lean_code)
-                if verify_error is not None:
-                    return {
-                        "ok": False,
-                        "error": "Lean proof failed LTS_VERIFY_CMD verification",
-                        "verify_error": verify_error,
-                    }
-                item["status"] = "proved"
-                item["proved_by"] = author
-                item["proved_at"] = now
-                item["lean_code"] = lean_code.strip()
-                item["claimed_by"] = None
-                item["lease_until"] = 0
-                if note.strip():
-                    item["detail"] = note.strip()
-                _save_plan_unlocked(plan, team_dir)
-                return {"ok": True, "recorded": "lemma", "lemma": item}
-        return {"ok": False, "error": f"lemma {lemma_name} not found in plan for {problem_id}"}
+    if dead_end_result is not None:
+        try:
+            from .stall import record_attempt
+
+            stall_res = record_attempt(
+                problem_id,
+                agent=author,
+                session_id="teamwork",
+                lemma_name=lemma_name,
+                progress=False,
+                error_class="dead_end",
+                approach=note.strip(),
+                team_dir=team_dir,
+            )
+            dead_end_result["stall"] = stall_res
+        except (OSError, ValueError):
+            pass
+        return dead_end_result
+    return {"ok": False, "error": "unreachable"}
 
 
 def _parse_inner_verdict(stdout: str) -> dict[str, Any] | None:
@@ -1119,6 +1174,8 @@ def _run_verifier_cmd(env_var: str, content: str, suffix: str) -> str | None:
 
 def _run_verify_cmd(lean_code: str) -> str | None:
     """Run optional `LTS_VERIFY_CMD` on a temporary `.lean` file; return error tail on failure, else None."""
+    if strict_verifier_required() and not (os.environ.get("LTS_VERIFY_CMD") or "").strip():
+        return "verifier_unconfigured: LTS_VERIFY_CMD is required when LTS_REQUIRE_VERIFIER=1"
     return _run_verifier_cmd("LTS_VERIFY_CMD", lean_code, ".lean")
 
 
@@ -1131,6 +1188,8 @@ def _run_bound_verify_cmd(
     witness: str,
 ) -> str | None:
     """Run optional `LTS_BOUND_VERIFY_CMD` on a temporary JSON bound payload; return error tail on failure."""
+    if strict_verifier_required() and not (os.environ.get("LTS_BOUND_VERIFY_CMD") or "").strip():
+        return "bound_verifier_unconfigured: LTS_BOUND_VERIFY_CMD is required when LTS_REQUIRE_VERIFIER=1"
     payload = {
         "problem_id": problem_id,
         "lemma_name": lemma_name,
@@ -1379,7 +1438,35 @@ def record_ratchet(
             out["lint_errors"] = lint_errors
         if verify_error is not None:
             out["verify_error"] = verify_error
-        return out
+
+    try:
+        from .stall import record_attempt
+
+        stall_progress = decision == "keep" or promoted
+        error_class = ""
+        if promoted:
+            error_class = ""
+        elif verify_error is not None:
+            error_class = "verify_error"
+        elif lint_errors:
+            error_class = "lint_error"
+        elif decision != "keep":
+            error_class = "ratchet_discard"
+        stall_res = record_attempt(
+            problem_id,
+            agent=author,
+            session_id="teamwork",
+            lemma_name=lemma_name,
+            progress=stall_progress,
+            sorry_count=sorry_count if mode == "lean_proof" else None,
+            error_class=error_class,
+            approach=hypothesis,
+            team_dir=team_dir,
+        )
+        out["stall"] = stall_res
+    except (OSError, ValueError):
+        pass
+    return out
 
 
 def _statement_to_prop(statement: str) -> str:
