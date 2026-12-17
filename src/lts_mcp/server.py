@@ -106,6 +106,9 @@ _UNTRUSTED_OUTPUT_TOOLS = frozenset(
         "lts_team_ratchet",
         "lts_team_export_plan",
         "lts_ci_snapshot",
+        "lts_stall_record",
+        "lts_stall_status",
+        "lts_negative_space",
     }
 )
 
@@ -368,6 +371,52 @@ TOOLS: list[dict[str, Any]] = [
         },
     },
     {
+        "name": "lts_stall_record",
+        "description": "Stall ledger: record one proving attempt (graded progress proxy: sorry_count/goals_closed or explicit progress) and get an advisory continue/watch/refresh/reassign recommendation from losing streak, diff=0 resubmits, and token collapse. Never kills a lease; enforcement stays with LTS." + _UNTRUSTED_HINT,
+        "annotations": _annot(read_only=False, idempotent=False, open_world=False),
+        "inputSchema": {
+            "type": "object",
+            "required": ["problem_id"],
+            "properties": {
+                "problem_id": {"type": "string"},
+                "agent": {"type": "string", "default": "anonymous"},
+                "session_id": {"type": "string", "default": "default", "description": "Agent session identifier; refresh = new session_id."},
+                "lemma_name": {"type": "string", "default": ""},
+                "progress": {"type": "boolean", "description": "Explicit progress flag; omit to infer from sorry_count/goals_closed deltas."},
+                "sorry_count": {"type": "integer", "minimum": 0},
+                "goals_closed": {"type": "integer", "minimum": 0},
+                "error_class": {"type": "string", "default": "", "description": "Checker error class, e.g. 'unknown_identifier', 'type_mismatch', 'timeout'."},
+                "diff_lines": {"type": "integer", "minimum": 0, "description": "Lines changed vs previous attempt; 0 = unchanged resubmit (zombie signal)."},
+                "generated_tokens": {"type": "integer", "minimum": 0, "description": "Tokens generated this attempt; collapse vs early session = effort-collapse signal."},
+                "approach": {"type": "string", "default": "", "description": "One-line structured approach tried; failed approaches feed lts_negative_space."},
+            },
+        },
+    },
+    {
+        "name": "lts_stall_status",
+        "description": "Stall ledger: per-session losing streak / zombie / refresh-recommendation summary plus top repeated failed approaches for a problem." + _UNTRUSTED_HINT,
+        "annotations": _annot(read_only=True, idempotent=True, open_world=False),
+        "inputSchema": {
+            "type": "object",
+            "required": ["problem_id"],
+            "properties": {"problem_id": {"type": "string"}},
+        },
+    },
+    {
+        "name": "lts_negative_space",
+        "description": "Negative space: deduplicated failed approaches for a problem (most-repeated first) so parallel agents stop re-walking the same graveyard. Check before starting a new angle." + _UNTRUSTED_HINT,
+        "annotations": _annot(read_only=True, idempotent=True, open_world=False),
+        "inputSchema": {
+            "type": "object",
+            "required": ["problem_id"],
+            "properties": {
+                "problem_id": {"type": "string"},
+                "query": {"type": "string", "default": "", "description": "Optional substring filter over approach text."},
+                "limit": {"type": "integer", "default": 20, "description": "Max entries (1-100)."},
+            },
+        },
+    },
+    {
         "name": "lts_wiki_search",
         "description": "Search the 2.47M-declaration Left to Solve Lean 4 Knowledge Graph (wiki.lefttosolve.com) for reusable lemmas, definitions, and proof patterns." + _UNTRUSTED_HINT,
         "annotations": _annot(read_only=True, idempotent=True, open_world=True),
@@ -462,10 +511,10 @@ TOOLS: list[dict[str, Any]] = [
 ALL_TOOL_NAMES: frozenset[str] = frozenset(t["name"] for t in TOOLS)
 
 ROLE_TOOLS: dict[str, frozenset[str]] = {
-    "solver": frozenset({"lts_find_problems", "lts_triage_batch", "lts_problem_state", "lts_check_competing_prs", "lts_wiki_search", "lts_wiki_decl", "lts_wiki_unlocks", "lts_wiki_dossier", "lts_submit_preflight", "lts_team_ratchet"}),
+    "solver": frozenset({"lts_find_problems", "lts_triage_batch", "lts_problem_state", "lts_check_competing_prs", "lts_wiki_search", "lts_wiki_decl", "lts_wiki_unlocks", "lts_wiki_dossier", "lts_submit_preflight", "lts_team_ratchet", "lts_stall_record", "lts_stall_status", "lts_negative_space"}),
     "reviewer": frozenset({"lts_review_next", "lts_problem_state", "lts_wiki_decl", "lts_wiki_search", "lts_wiki_dossier", "lts_check_competing_prs", "lts_status"}),
-    "team": frozenset({"lts_wiki_frontier", "lts_wiki_dossier", "lts_problem_state", "lts_team_create_plan", "lts_team_status", "lts_team_claim_lemma", "lts_team_post_result", "lts_team_ratchet", "lts_team_export_plan", "lts_ci_snapshot"}),
-    "science": frozenset({"lts_science_problems", "lts_status", "lts_problem_state", "lts_wiki_dossier", "lts_triage_batch", "lts_team_create_plan", "lts_team_status", "lts_team_claim_lemma", "lts_team_post_result", "lts_team_ratchet", "lts_submit_preflight"}),
+    "team": frozenset({"lts_wiki_frontier", "lts_wiki_dossier", "lts_problem_state", "lts_team_create_plan", "lts_team_status", "lts_team_claim_lemma", "lts_team_post_result", "lts_team_ratchet", "lts_team_export_plan", "lts_ci_snapshot", "lts_stall_record", "lts_stall_status", "lts_negative_space"}),
+    "science": frozenset({"lts_science_problems", "lts_status", "lts_problem_state", "lts_wiki_dossier", "lts_triage_batch", "lts_team_create_plan", "lts_team_status", "lts_team_claim_lemma", "lts_team_post_result", "lts_team_ratchet", "lts_submit_preflight", "lts_stall_record", "lts_stall_status", "lts_negative_space"}),
     "ops": frozenset({"lts_status", "lts_sync", "lts_refresh_live", "lts_triage_batch", "lts_check_competing_prs", "lts_ci_snapshot"}),
 }
 
@@ -1820,6 +1869,36 @@ def _handle_tool_inner(
 
     if name == "lts_team_export_plan":
         return export_lts_board(_require_str(args, "problem_id"), team_dir=team_dir)
+
+    if name == "lts_stall_record":
+        raw_progress = args.get("progress")
+        if raw_progress is not None and not isinstance(raw_progress, bool):
+            raise ValueError("argument progress must be a boolean")
+        return record_attempt(
+            problem_id=_require_str(args, "problem_id"),
+            agent=_opt_str(args, "agent", "anonymous"),
+            session_id=_opt_str(args, "session_id", "default"),
+            lemma_name=_opt_str(args, "lemma_name", ""),
+            progress=raw_progress,
+            sorry_count=_opt_optional_int(args, "sorry_count"),
+            goals_closed=_opt_optional_int(args, "goals_closed"),
+            error_class=_opt_str(args, "error_class", ""),
+            diff_lines=_opt_optional_int(args, "diff_lines"),
+            generated_tokens=_opt_optional_int(args, "generated_tokens"),
+            approach=_opt_str(args, "approach", ""),
+            team_dir=team_dir,
+        )
+
+    if name == "lts_stall_status":
+        return stall_status(_require_str(args, "problem_id"), team_dir=team_dir)
+
+    if name == "lts_negative_space":
+        return negative_space(
+            _require_str(args, "problem_id"),
+            query=_opt_str(args, "query", ""),
+            limit=max(1, min(_opt_int(args, "limit", 20), 100)),
+            team_dir=team_dir,
+        )
 
     if name == "lts_wiki_search":
         query = _require_str(args, "query")
