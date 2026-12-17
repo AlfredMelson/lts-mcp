@@ -1089,6 +1089,28 @@ The lemma below is prose, not a subgoal.
             self.assertIn(str(code), p_err["error"])
             self.assertTrue(fp.closed)
 
+    def test_invalid_science_catalogue_is_not_a_zero_match_search(self):
+        for domain in ("physics", "biology"):
+            with self.subTest(domain=domain):
+                def lookup(payload):
+                    with mock.patch.object(server_mod, "http_get_json", return_value=payload) as fetch:
+                        result = server_mod.handle_tool(
+                            "lts_science_problems", {"domain": domain, "query": "fictional"}, db_path=self.db_path
+                        )
+                    fetch.assert_called_once()
+                    return result
+
+                for payload in ({"count": 1}, {"problems": None}, {"problems": {"id": "p"}}, {"problems": [None]}):
+                    result = lookup(payload)
+                    self.assertIs(result.get("ok"), False, result)
+                    self.assertIn("problems", result["error"])
+                    self.assertNotIn("matched", result)
+
+                for payload in ({"count": 0, "problems": []}, {"problems": [{"id": "p", "title": "different"}]}):
+                    result = lookup(payload)
+                    self.assertEqual(result["matched"], 0)
+                    self.assertEqual(result["items"], [])
+
     def test_science_problems_domains_filtering_truncation_and_validation(self):
         long_stmt = "Quantum chromodynamics lattice gap problem: " + ("x" * 500)
         physics_payload = {
