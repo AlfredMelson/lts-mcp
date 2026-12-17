@@ -716,6 +716,34 @@ def _compute_blocked_reasons(
     return reasons
 
 
+def _parent_blocker(repo: str, pid: str, state: dict[str, Any]) -> str | None:
+    """A derived step can appear on the site before its reduction lands."""
+    match = re.fullmatch(r"(.+\.R[0-9]+)\.H[0-9]+", pid)
+    if not match:
+        return "step0_unverified_parent" if state.get("kind") == "step" else None
+    parent = match.group(1)
+    if state.get("reduction", parent) != parent or "/" in parent or "\\" in parent:
+        return "step0_unverified_parent"
+    path = f"reductions/{parent}.lean"
+    url = f"https://api.github.com/repos/{repo}/contents/{urllib.parse.quote(path)}?ref=main"
+    try:
+        data = http_get_json(url, timeout=10.0)
+    except urllib.error.HTTPError as exc:
+        exc.close()
+        return "parent_reduction_missing" if exc.code == 404 else "step0_unverified_parent"
+    except (urllib.error.URLError, ValueError, OSError):
+        return "step0_unverified_parent"
+    if not isinstance(data, dict) or data.get("type") != "file" or data.get("path") != path:
+        return "step0_unverified_parent"
+    return None
+
+
+def _matching_prs(prs: list[dict[str, Any]], pid: str) -> list[dict[str, Any]]:
+    """GitHub can match reordered dotted components even for a quoted query."""
+    pattern = re.compile(r"(?<![\w.])" + re.escape(pid) + r"(?!\w)", re.IGNORECASE)
+    return [pr for pr in prs if pattern.search(str(pr.get("title") or ""))]
+
+
 def _normalize_pr_items(data: dict[str, Any]) -> list[dict[str, Any]]:
     raw_items = data.get("items") or []
     prs: list[dict[str, Any]] = []
@@ -1413,7 +1441,7 @@ def _handle_tool_inner(
             try:
                 q_id = urllib.parse.quote(pid, safe="")
                 data = http_get_json(f"{site}/api/problems/{q_id}", timeout=10.0)
-                if isinstance(data, dict) and data.get("id"):
+                if isinstance(data, dict) and data.get("id") == pid:
                     live_item = data
                     live_status = "ok"
                 else:
@@ -1449,8 +1477,12 @@ def _handle_tool_inner(
         )
         if live_status == "skipped":
             blocked_reasons.append("step0_unverified_skipped")
-        elif live_status in ("error", "invalid_response"):
+        elif live_status not in ("ok", "gone", "not_found"):
             blocked_reasons.append("step0_unverified_error")
+        elif live_item and not blocked_reasons:
+            blocker = _parent_blocker(repo, pid, live_item)
+            if blocker:
+                blocked_reasons.append(blocker)
         recommend_work = len(blocked_reasons) == 0
         include_skeleton = _opt_bool(args, "include_skeleton", False)
         live_view = live_item
@@ -1585,9 +1617,9 @@ def _handle_tool_inner(
         data = res["data"]
         raw_items = data.get("items")
         items_len = len(raw_items) if isinstance(raw_items, list) else 0
-        competing_prs = _normalize_pr_items(data)
+        competing_prs = _matching_prs(_normalize_pr_items(data), pid)
         raw_total = data.get("total_count")
-        total_count = raw_total if isinstance(raw_total, int) else len(competing_prs)
+        total_count = raw_total if isinstance(raw_total, int) else items_len
         incomplete = bool(data.get("incomplete_results", False))
         verified = bool(not incomplete and total_count <= items_len)
         out = {
@@ -1597,7 +1629,7 @@ def _handle_tool_inner(
             "total_count": total_count,
             "incomplete_results": incomplete,
             "competing_prs": competing_prs,
-            "has_competing_pr": bool(competing_prs or total_count > 0),
+            "has_competing_pr": bool(competing_prs or not verified),
         }
         if not verified:
             out["blocked_reason"] = "step0_unverified_incomplete"
@@ -1664,10 +1696,7 @@ def _handle_tool_inner(
                                 sub_incomplete = bool(sub_data.get("incomplete_results", False))
                                 sub_total = _safe_int_field(sub_data.get("total_count"))
                                 sub_prs = _normalize_pr_items(sub_data)
-                                pid_low = pid.lower()
-                                prs_by_pid[pid] = [
-                                    pr for pr in sub_prs if pid_low in str(pr.get("title") or "").lower()
-                                ]
+                                prs_by_pid[pid] = _matching_prs(sub_prs, pid)
                                 if sub_incomplete or sub_total > sub_len:
                                     unverified_reason_by_pid[pid] = "step0_unverified_incomplete"
                                     if pr_check_error is None:
@@ -1676,10 +1705,7 @@ def _handle_tool_inner(
                         else:
                             all_prs = _normalize_pr_items(data)
                             for pid, _ in searchable:
-                                pid_low = pid.lower()
-                                prs_by_pid[pid] = [
-                                    pr for pr in all_prs if pid_low in str(pr.get("title") or "").lower()
-                                ]
+                                prs_by_pid[pid] = _matching_prs(all_prs, pid)
                             if overflow:
                                 pr_check_ok = False
                                 pr_check_error = "GitHub search results incomplete or truncated"
@@ -1711,6 +1737,10 @@ def _handle_tool_inner(
                 team = load_plan(pid, team_dir)
             except ValueError:
                 team = None
+            if local and not blocked_reasons:
+                blocker = _parent_blocker(repo, pid, local)
+                if blocker:
+                    blocked_reasons.append(blocker)
             safe_to_attempt = len(blocked_reasons) == 0
             item_entry: dict[str, Any] = {
                 "problem_id": pid,

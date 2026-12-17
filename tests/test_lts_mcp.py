@@ -743,6 +743,75 @@ The lemma below is prose, not a subgoal.
             with closing(connect(self.db_path)) as conn:
                 self.assertEqual(conn.execute("SELECT COUNT(*) FROM problems").fetchone()[0], 0)
 
+    def test_step_requires_parent_on_main_in_live_and_batch_triage(self):
+        parent = "P.R4.H1.R3"
+        pid = parent + ".H1"
+        step = {"id": pid, "kind": "step", "reduction": parent, "title": "Child"}
+        with closing(connect(self.db_path)) as conn:
+            upsert_problems(conn, [step])
+
+        def get(url, timeout):
+            if "/api/problems/" in url:
+                return step
+            if "/search/issues" in url:
+                return {"total_count": 0, "items": []}
+            self.assertEqual(url, f"https://api.github.com/repos/test/repo/contents/reductions/{parent}.lean?ref=main")
+            if status != 200:
+                raise urllib.error.HTTPError(url, status, "unavailable", {}, None)
+            return {"type": "file", "path": f"reductions/{parent}.lean"}
+
+        for status, reason in [(404, "parent_reduction_missing"), (503, "step0_unverified_parent"), (200, None)]:
+            with self.subTest(status=status), mock.patch.object(server_mod, "http_get_json", side_effect=get):
+                state = server_mod._handle_tool_inner("lts_problem_state", {"problem_id": pid},
+                                                      self.db_path, self.team_dir, repo="test/repo")
+                batch = server_mod._handle_tool_inner("lts_triage_batch", {"problem_ids": [pid]},
+                                                      self.db_path, self.team_dir, repo="test/repo")
+                for result in (state, batch["items"][0]):
+                    self.assertEqual(result["blocked_reasons"], [reason] if reason else [])
+                    self.assertEqual(result["claimable"], reason is None)
+                    self.assertEqual(result["safe_to_attempt"], reason is None)
+
+    def test_unverified_live_step_cannot_fall_back_to_clean_index(self):
+        pid = "P.R1.H1"
+        with closing(connect(self.db_path)) as conn:
+            upsert_problems(conn, [{"id": pid, "kind": "step", "title": "Step"}])
+        for response in ({"id": "Other"}, {"id": pid, "reduction": "Other.R1"}):
+            with mock.patch.object(server_mod, "http_get_json", return_value=response) as get:
+                state = server_mod._handle_tool_inner("lts_problem_state", {"problem_id": pid},
+                                                      self.db_path, self.team_dir)
+                self.assertFalse(state["claimable"])
+                self.assertEqual(get.call_count, 1)
+        error = urllib.error.HTTPError("https://example.org", 503, "offline", {}, None)
+        with mock.patch.object(server_mod, "http_get_json", side_effect=error):
+            state = server_mod._handle_tool_inner("lts_problem_state", {"problem_id": pid},
+                                                  self.db_path, self.team_dir)
+            self.assertIn("step0_unverified_error", state["blocked_reasons"])
+            self.assertFalse(state["claimable"])
+
+    def test_competing_titles_match_same_id_in_single_and_batch(self):
+        pid = "P.R4.H1.R3.H1"
+        titles = ["P.R4.H1.R2.H1.R3", pid + "0", "other." + pid, "[batch] " + pid.lower() + ", X"]
+        hits = [{"number": i, "title": title} for i, title in enumerate(titles)]
+        with mock.patch.object(server_mod, "http_get_json", return_value={"items": hits, "total_count": 4}):
+            single = server_mod._handle_tool_inner("lts_check_competing_prs", {"problem_id": pid},
+                                                   self.db_path, self.team_dir)
+            batch = server_mod._handle_tool_inner("lts_triage_batch", {"problem_ids": [pid]},
+                                                  self.db_path, self.team_dir)
+        self.assertTrue(single["verified"])
+        self.assertEqual([pr["number"] for pr in single["competing_prs"]], [3])
+        self.assertEqual(single["competing_prs"], batch["items"][0]["competing_prs"])
+
+    def test_fuzzy_hits_do_not_hide_incomplete_search(self):
+        for count in (1, 20):
+            pid = f"P.R1.H{count}"
+            data = {"items": [{"title": "P.H1.R1", "number": 1}], "total_count": count}
+            with mock.patch.object(server_mod, "http_get_json", return_value=data):
+                result = server_mod._handle_tool_inner("lts_check_competing_prs", {"problem_id": pid},
+                                                       self.db_path, self.team_dir)
+            self.assertEqual(result["verified"], count == 1)
+            self.assertEqual(result["competing_prs"], [])
+            self.assertEqual(result["has_competing_pr"], count > 1)
+
     def test_check_competing_prs_success_and_http_errors(self):
         seen_urls: list[str] = []
 
