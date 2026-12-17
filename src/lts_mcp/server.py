@@ -2277,18 +2277,18 @@ def _handle_tool_inner(
         for p in filtered[:limit]:
             stmt = str(p.get("statement") or "")
             truncated = len(stmt) > 400
-            pid = p.get("id")
+            science_id = p.get("id")
             entry: dict[str, Any] = {
-                "id": pid,
+                "id": science_id,
                 "title": p.get("title"),
                 "statement": stmt[:397] + "..." if truncated else stmt,
                 "statement_truncated": truncated,
             }
             if (
-                isinstance(pid, str) and 0 < len(pid) <= 300
-                and _SAFE_PROBLEM_ID_RE.fullmatch(pid) and ".." not in pid and pid != "."
+                isinstance(science_id, str) and 0 < len(science_id) <= 300
+                and _SAFE_PROBLEM_ID_RE.fullmatch(science_id) and ".." not in science_id and science_id != "."
             ):
-                entry["problem_url"] = f"{site}/{domain}/p/{urllib.parse.quote(pid, safe='')}"
+                entry["problem_url"] = f"{site}/{domain}/p/{urllib.parse.quote(science_id, safe='')}"
             verification_type = p.get("verify")
             if isinstance(verification_type, str) and re.fullmatch(r"[A-Za-z0-9_-]{1,40}", verification_type):
                 entry["verification_type"] = verification_type
