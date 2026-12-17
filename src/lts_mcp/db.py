@@ -1538,11 +1538,11 @@ def refresh_fast(
             with closing(connect(db_path)) as conn:
                 meta = dict(
                     conn.execute(
-                        "SELECT key, value FROM meta WHERE key IN ('last_live_refresh_ns', 'last_fast_refresh', 'ledger_json')"
+                        "SELECT key, value FROM meta WHERE key IN ('last_live_refresh_ns', 'last_live_refresh_site', 'last_fast_refresh', 'ledger_json')"
                     ).fetchall()
                 )
             raw_ns = meta.get("last_live_refresh_ns")
-            if raw_ns is not None:
+            if raw_ns is not None and meta.get('last_live_refresh_site') == site:
                 try:
                     last_ns = int(raw_ns)
                 except (ValueError, TypeError):
@@ -1656,7 +1656,12 @@ def refresh_fast(
 
             meta_rows = [("last_fast_refresh", str(now))]
             if not errors:
-                meta_rows.append(("last_live_refresh_ns", str(now_ns)))
+                meta_rows.extend((
+                    ("last_live_refresh_ns", str(now_ns)), ("last_live_refresh_site", site),
+                ))
+            else:
+                # A partial refresh may have changed the shared snapshot.
+                conn.execute("DELETE FROM meta WHERE key IN ('last_live_refresh_ns', 'last_live_refresh_site')")
             if ledger_doc is not None:
                 meta_rows.append(("ledger_json", json.dumps(ledger_doc, ensure_ascii=False)))
                 ledger_summary = _summarize_ledger(ledger_doc)
