@@ -309,7 +309,9 @@ def _lean_interp_differs(body: str) -> bool:
     return depth > 0
 
 
-def _lean_scan(s: str) -> tuple[list[tuple[int, int]], list[tuple[str, int, int]]]:
+def _lean_scan(
+    s: str, *, first_module_doc: list[int] | None = None,
+) -> tuple[list[tuple[int, int]], list[tuple[str, int, int]]]:
     interest, closing = re.compile(r"--|/-|[\"'«]|r#*\""), re.compile(r"/-|-/")
     spans: list[tuple[int, int]] = []
     issues: list[tuple[str, int, int]] = []
@@ -338,6 +340,8 @@ def _lean_scan(s: str) -> tuple[list[tuple[int, int]], list[tuple[str, int, int]
                     break
                 depth += 1 if k.group() == "/-" else -1
                 j = k.end()
+            if depth == 0 and first_module_doc is not None and not first_module_doc and s.startswith("/-!", p):
+                first_module_doc.append(len(spans))
             i, prev = j, "start"
         elif t == "«":
             j = s.find("»", p + 1)
@@ -418,8 +422,11 @@ def _lean_scan(s: str) -> tuple[list[tuple[int, int]], list[tuple[str, int, int]
     return spans, issues
 
 
-def _strip_comments_with_issues(code: str) -> tuple[str, list[str]]:
-    spans, issues = _lean_scan(code)
+def _strip_comments_with_issues(
+    code: str, *, module_doc_prefix: list[str] | None = None,
+) -> tuple[str, list[str]]:
+    first_module_doc: list[int] | None = [] if module_doc_prefix is not None else None
+    spans, issues = _lean_scan(code, first_module_doc=first_module_doc)
     lex_errors: list[str] = []
     seen: set[str] = set()
     for kind, pos, _ in issues:
@@ -447,16 +454,22 @@ def _strip_comments_with_issues(code: str) -> tuple[str, list[str]]:
             lex_errors.append(what)
     # Join spans with spaces when separated by comments so adjacent tokens across `a/-c-/b` cannot paste together.
     parts: list[str] = []
+    doc_index = first_module_doc[0] if first_module_doc else -1
     for idx, (a, b) in enumerate(spans):
+        if idx == doc_index and module_doc_prefix is not None:
+            module_doc_prefix.append("".join(parts))
         if idx > 0 and a > spans[idx - 1][1]:
             parts.append(" ")
         parts.append(code[a:b])
-    return "".join(parts), lex_errors
+    clean = "".join(parts)
+    if doc_index == len(spans) and module_doc_prefix is not None:
+        module_doc_prefix.append(clean)
+    return clean, lex_errors
 
 
-def strip_lean_comments(code: str) -> str:
-    """Strip Lean line (`-- ...`) and block (`/- ... -/`) comments for safe static checks."""
-    clean, _ = _strip_comments_with_issues(code)
+def strip_lean_comments(code: str, *, module_doc_prefix: list[str] | None = None) -> str:
+    """Strip Lean comments; optionally collect the clean text before the first module doc."""
+    clean, _ = _strip_comments_with_issues(code, module_doc_prefix=module_doc_prefix)
     return clean
 
 
