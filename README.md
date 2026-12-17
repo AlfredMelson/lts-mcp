@@ -189,6 +189,17 @@ lts-mcp --update                                        # git pull --ff-only (ed
 python3 -I -W error -m unittest discover -s tests -v    # zero-warning stdlib test suite
 ```
 
+### Contributors & Community
+
+Huge thank you to everyone helping make `lts-mcp` faster, safer, and more useful for the Left to Solve community:
+
+- **[`@NotoriousPyro`](https://github.com/NotoriousPyro)** — parent reduction verification on `main`, literal ID boundary filtering for competing PRs ([#5](https://github.com/hawktalktech/lts-mcp/pull/5)), and opt-in changed-file inspection for `[batch]` PRs ([#6](https://github.com/hawktalktech/lts-mcp/pull/6)).
+- **[`@oneski`](https://github.com/oneski)** — wiki dossier integration ([#1](https://github.com/hawktalktech/lts-mcp/issues/1)) and building the 50k+ problem [`left-to-solve-dossiers`](https://github.com/oneski/left-to-solve-dossiers) corpus.
+- **[`@EternalNeww`](https://github.com/EternalNeww)** — integrating `lts-mcp` into `lefttosolve2/open-math-agents`'s official `AGENTS.md` ([#303407](https://github.com/lefttosolve2/open-math-agents/pull/303407)).
+- The **Left to Solve** maintainers and community for building an open, verifiable frontier math & science proving ground.
+
+Issues, bug reports, and PRs are always welcome!
+
 ---
 
 ## FOR AI AGENTS
