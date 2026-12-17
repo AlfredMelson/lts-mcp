@@ -1910,6 +1910,19 @@ def _handle_tool_inner(
                         e.close()
                 except (urllib.error.URLError, ValueError, OSError) as e:
                     out["statement_lean_error"] = str(e)
+                if "statement_lean_error" in out and live_item is not None:
+                    out["problem_url"] = f"{site}/p/{urllib.parse.quote(pid, safe='')}"
+                    source_file = live_item.get("file")
+                    upstream_commit = live_item.get("upstreamCommit")
+                    if (
+                        site == "https://lefttosolve.com" and repo.lower() == "lefttosolve2/open-math-agents"
+                        and isinstance(source_file, str) and len(source_file) <= 500
+                        and re.fullmatch(r"FormalConjectures/(?:[A-Za-z0-9_-]+/)*[A-Za-z0-9_-]+\.lean", source_file)
+                        and isinstance(upstream_commit, str) and re.fullmatch(r"[a-fA-F0-9]{40}", upstream_commit)
+                    ):
+                        out["upstream_lean_reference_url"] = (
+                            f"https://github.com/google-deepmind/formal-conjectures/blob/{upstream_commit}/{source_file}"
+                        )
         if live_error is not None:
             out["live_error"] = live_error
         if include_dossier:
