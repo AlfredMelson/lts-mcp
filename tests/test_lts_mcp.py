@@ -2489,13 +2489,19 @@ The lemma below is prose, not a subgoal.
 
         non_git_dir = Path(self.tmp.name) / "wheel_install"
         non_git_dir.mkdir()
-        with mock.patch.object(update_mod.subprocess, "run", return_value=mock.Mock(returncode=0)) as run_mock:
-            rc_wheel = run_self_update(repo="hawktalktech/lts-mcp", repo_dir=non_git_dir)
-        self.assertEqual(rc_wheel, 0)
-        self.assertIn("--upgrade", run_mock.call_args[0][0])
-        self.assertIn("--user", run_mock.call_args[0][0])
-        self.assertEqual(run_mock.call_args[0][0][-1], "lts-mcp")
-
+        for prefix, expect_user in (("/python", True), ("/venv", False)):
+            with (
+                self.subTest(prefix=prefix),
+                mock.patch.object(update_mod.sys, "prefix", prefix),
+                mock.patch.object(update_mod.sys, "base_prefix", "/python"),
+                mock.patch.object(update_mod.subprocess, "run", return_value=mock.Mock(returncode=0)) as run_mock,
+            ):
+                rc_wheel = run_self_update(repo="hawktalktech/lts-mcp", repo_dir=non_git_dir)
+                self.assertEqual(rc_wheel, 0)
+                command = run_mock.call_args.args[0]
+                self.assertEqual(command[:4], [sys.executable, "-m", "pip", "install"])
+                self.assertEqual(command[-2:], ["--upgrade", "lts-mcp"])
+                self.assertEqual("--user" in command, expect_user)
     def test_http_get_text_gzip_and_truncation(self):
         import gzip
 

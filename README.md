@@ -65,7 +65,9 @@ failure. No GitHub token or Lean install is needed for this smoke test.
 
 This deliberately skips the review lists and live checks. A successful
 lookup is not clearance to claim; follow the [STEP 0 checks](#operational-invariants-mandatory)
-before working on a problem. To unregister the pilot, run
+before working on a problem. To update an existing pilot install, run
+`"$PILOT/venv/bin/python" -m pip install --upgrade lts-mcp` and start a new
+Codex session. To unregister the pilot, run
 `codex mcp remove lts-reviewer-pilot`. This does not delete the index.
 
 **Claude Code:**
@@ -358,7 +360,7 @@ lts-mcp [--role <profiles>] [--doctor] [--install-skills DIR] [--check-update] [
   --doctor              Print JSON diagnostics (FTS5, DB, verifiers, skills SHA/source), exit 0/1
   --install-skills DIR  Copy all 5 bundled */SKILL.md files into DIR atomically, print JSON, exit 0/1
   --check-update        Check latest GitHub release/tag (24h SQLite TTL), print JSON, exit 0
-  --update              git pull --ff-only origin main (editable) | pip install --user --upgrade lts-mcp (PyPI)
+  --update              Upgrade a wheel in its Python environment, or fast-forward an editable checkout
 
 lts-index [--db PATH] [--site URL] [--max-pages N] [--kind open|known|unformalized|all]
           [--offset N] [--workers 1..6] [--no-reviews] [--fast-refresh]

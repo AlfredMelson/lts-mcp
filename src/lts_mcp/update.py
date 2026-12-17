@@ -326,7 +326,7 @@ def _is_expected_origin(remote_url: str, repo: str) -> bool:
 
 
 def run_self_update(repo: str = UPDATE_REPO, repo_dir: Path | None = None) -> int:
-    """Safely pull --ff-only for editable git checkouts, or pip --user --upgrade for wheel installs."""
+    """Safely pull --ff-only for git checkouts, or upgrade a wheel with its own interpreter."""
     repo = (repo or UPDATE_REPO).strip()
     checkout_dir = Path(repo_dir) if repo_dir is not None else Path(__file__).resolve().parents[2]
     if (checkout_dir / ".git").exists():
@@ -371,14 +371,9 @@ def run_self_update(repo: str = UPDATE_REPO, repo_dir: Path | None = None) -> in
         )
         return int(pull_proc.returncode)
 
-    cmd = [
-        sys.executable,
-        "-m",
-        "pip",
-        "install",
-        "--user",
-        "--upgrade",
-        "lts-mcp",
-    ]
+    cmd = [sys.executable, "-m", "pip", "install"]
+    if sys.prefix == sys.base_prefix:
+        cmd.append("--user")
+    cmd.extend(["--upgrade", "lts-mcp"])
     proc = subprocess.run(cmd, check=False)
     return int(proc.returncode)
