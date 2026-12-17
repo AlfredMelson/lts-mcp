@@ -2613,6 +2613,8 @@ The lemma below is prose, not a subgoal.
         self.assertTrue(fp_404.closed)
         self.assertNotIn("statement_lean", p_404)
         self.assertIn("404", p_404["statement_lean_error"])
+        self.assertEqual(p_404["problem_url"], "https://lefttosolve.com/p/Erdos.404")
+        self.assertNotIn("upstream_lean_reference_url", p_404)
 
         # Traversal / invalid IDs never trigger http_get_text
         for bad_id in ("../etc/passwd", "foo/bar", "Erdos..101", "."):
@@ -2630,6 +2632,39 @@ The lemma below is prose, not a subgoal.
                 p_bad = json.loads(r_bad["result"]["content"][0]["text"])
             self.assertNotIn("statement_lean", p_bad)
             self.assertIn("invalid problem_id", p_bad["statement_lean_error"])
+
+    def test_problem_state_keeps_lean_source_link_when_raw_fetch_is_rate_limited(self):
+        pid = "Fixture.Problem"
+        fp = io.BytesIO(b"rate limit")
+        unavailable = urllib.error.HTTPError(
+            "https://raw.githubusercontent.com/lefttosolve2/open-math-agents/main/statements/Fixture.Problem.lean",
+            429, "Too Many Requests", {}, fp,
+        )
+        commit = "9097e2f90e66d2f6244209cb1c07f7120d17ec53"
+        live = {
+            "id": pid, "liveAgents": 0, "upstreamCommit": commit,
+            "file": "FormalConjectures/Wikipedia/DiophantineTuple.lean",
+        }
+        with (
+            mock.patch.object(server_mod, "http_get_json", return_value=live),
+            mock.patch.object(server_mod, "http_get_text", side_effect=unavailable) as fetch,
+        ):
+            out = server_mod.handle_tool(
+                "lts_problem_state", {"problem_id": pid, "include_skeleton": True},
+                db_path=self.db_path, team_dir=self.team_dir,
+            )
+        fetch.assert_called_once()
+        self.assertTrue(fp.closed)
+        self.assertEqual(out["live_status"], "ok")
+        self.assertIn("429", out["statement_lean_error"])
+        self.assertNotIn("statement_lean", out)
+        self.assertNotIn("statement_sha256", out)
+        self.assertEqual(out.get("problem_url"), "https://lefttosolve.com/p/Fixture.Problem")
+        self.assertEqual(
+            out.get("upstream_lean_reference_url"),
+            f"https://github.com/google-deepmind/formal-conjectures/blob/{commit}/"
+            "FormalConjectures/Wikipedia/DiophantineTuple.lean",
+        )
 
     def test_problem_state_blocked_reasons_exact(self):
         with closing(connect(self.db_path)) as conn:
