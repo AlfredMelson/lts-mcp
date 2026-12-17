@@ -1300,15 +1300,27 @@ def _run_submit_preflight(
                 errors.append(f"{key} failed: {res.get('error') or env_var}")
 
     ready = len(errors) == 0
+    kernel_result = (official_checks or {}).get("kernel_verify") or {}
+    if not has_kernel_verify_env:
+        kernel_status = "not_configured"
+    elif kernel_result.get("passed") is True:
+        kernel_status = "passed"
+    elif kernel_result.get("passed") is False:
+        kernel_status = "failed"
+    else:
+        kernel_status = "not_run"
     out: dict[str, Any] = {
         "problem_id": pid,
         "mode": effective_mode,
         "scope": "local_preflight",
+        "kernel_check_status": kernel_status,
+        "target_statement_match": "not_attested",
         "passed": ready,
         "ready": ready,
         "submission_eligibility_checked": False,
         "readiness_note": (
-            "passed and ready describe local Lean checks only. They do not establish claimability or eligibility to submit."
+            "passed and ready describe local Lean checks only. They do not establish claimability or eligibility to submit. "
+            "A kernel pass verifies the theorem in the supplied file, not that it matches the official target statement."
         ),
         "errors": errors,
         "warnings": warnings_list,
@@ -1318,7 +1330,7 @@ def _run_submit_preflight(
             "Verify the live problem state and check for competing PRs before claiming or submitting.",
             "A local preflight pass is not an official submission verdict; follow the repository's verification workflow.",
             "No sorry, sorryAx, native_decide, #eval, unsafeBaseIO, or skipKernelTC.",
-            "Theorem signature must match OMA.solution / OMA.disproof exactly.",
+            "Use the official checker to verify the exact target statement, even after a local Lean kernel pass.",
             "If using teammates' lemmas from Teamwork Mode, keep `-- uses board #<n> <lemma> · by @<handle>` comments for credit.",
         ],
         "join_url": f"{site}/join",

@@ -169,7 +169,10 @@ Teamwork lemma `DONE` or submit it.
 handoff checklist without a proof, but does not pass or report readiness
 until it has non-empty Lean source to check. The `ready` and `passed` fields
 describe this local check, not permission to submit:
-`submission_eligibility_checked` is always false. Check live problem state and
+`kernel_check_status` distinguishes a pass, failure, missing configuration, and a
+configured check that did not run. Even a Lean kernel pass only verifies the theorem
+in the file: `target_statement_match` is `not_attested` by preflight. Run the official
+proof checker for the exact target. `submission_eligibility_checked` is always false. Check live problem state and
 competing PRs separately. For physics or biology computation artifacts, follow
 the individual challenge contract instead of this Lean preflight.
 
