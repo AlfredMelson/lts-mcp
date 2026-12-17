@@ -129,6 +129,11 @@ Hard Math, Physics, and Biology problems rarely yield to a single one-shot promp
 
 ### What's New (Updates)
 
+- **Unreleased (Prior-Art Collision Checker):**
+  - **2 new tools (27 total):** `lts_prior_art_check` (solver/team/science/reviewer/ops) and `lts_prior_art_refresh` (ops). Check *before* claiming work whether a problem is already solved/formalized elsewhere -- template case erdos-530, certified on Conjectures.io 2026-12-04, re-merged in LTS 2026-12-10.
+  - **Tier 1 local mirrors** (cached, refresh keeps stale on per-source failure): erdosproblems.com `problems.yaml` status, LTS `/api/solved-elsewhere` + `open_review.json`, formal-conjectures `@[category research solved]` from a local checkout (`LTS_FC_DIR`), Conjectures.io/Palomar drop-in JSON mirrors. **Tier 2 live delta** (opt-in, free endpoints, 7-day disk cache): MathOverflow/Math.SE answers *and* comments, arXiv, OpenAlex. **Tier 3:** BM25 over mirror text.
+  - **Verdict:** `collision: none|possible|confirmed` + matches + `formalization_still_useful` (False only when a formal/certified solution already exists). Advisory only.
+
 - **Unreleased (Stall Ledger & Negative Space):**
   - **3 new tools (25 total):** `lts_stall_record`, `lts_stall_status`, `lts_negative_space` in `solver`/`team`/`science` roles.
   - **Effort-collapse detection:** per-session losing streak, diff=0 resubmit streak, and generated-token collapse -> advisory `continue`/`watch`/`refresh`/`reassign` recommendation (refresh at streak >= 4, zombie at diff=0 x2 / streak >= 9 / token collapse). Thresholds mined from Zhou et al.'s autoresearch-scaling trajectories (1,473 runs): P(new best) 0.44 -> 0.011 as streak grows 0 -> 13+. Advisory only -- never kills a lease; enforcement stays with LTS/`tools/oma.sh`.
