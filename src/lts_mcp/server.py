@@ -2258,8 +2258,9 @@ def _handle_tool_inner(
             return {"ok": False, "domain": domain, "error": str(e)}
         if not isinstance(data, dict):
             return {"ok": False, "domain": domain, "error": "unexpected science API response"}
-        raw_problems = data.get("problems")
-        problems = [p for p in raw_problems if isinstance(p, dict)] if isinstance(raw_problems, list) else []
+        problems = data.get("problems")
+        if not isinstance(problems, list) or not all(isinstance(problem, dict) for problem in problems):
+            return {"ok": False, "domain": domain, "error": "unexpected science API response: expected a problems list of objects"}
         raw_count = data.get("count")
         count = raw_count if isinstance(raw_count, int) else len(problems)
         if query:
