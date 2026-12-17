@@ -165,6 +165,12 @@ the snippet rules. Do not remove a required import just to satisfy snippet lint.
 Use the file verifier for that proof; a local file pass does not mark the
 Teamwork lemma `DONE` or submit it.
 
+**Submission preflight is local:** `lts_submit_preflight` can show the
+handoff checklist without a proof, but does not pass or report readiness
+until it has non-empty Lean source to check. A local pass covers only the
+checks performed in that call; it does not clear a claim, check competing
+PRs, or replace the official verification and submission workflow.
+
 **Contributors (editable install from source):**
 
 ```bash

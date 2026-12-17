@@ -1085,19 +1085,22 @@ def _run_submit_preflight(
         )
 
     code_text = lean_code
-    if not code_text and resolved_target_fp is not None:
+    if not code_text.strip() and resolved_target_fp is not None:
         if resolved_target_fp.is_file():
             code_text = resolved_target_fp.read_text(encoding="utf-8", errors="replace")
         else:
             errors.append(f"file not found: {file_path}")
-    if strict_verifier and not code_text:
-        errors.append(
-            "kernel_verification_skipped: no lean_code or file_path provided while LTS_REQUIRE_VERIFIER=1"
-        )
+    has_source = bool(code_text.strip())
+    if not has_source:
+        errors.append("source_not_provided: provide non-empty lean_code or a file_path containing Lean source")
+        if strict_verifier:
+            errors.append(
+                "kernel_verification_skipped: no lean_code or file_path provided while LTS_REQUIRE_VERIFIER=1"
+            )
 
     is_worktree = _is_git_worktree(rd) if rd is not None else False
 
-    if code_text:
+    if has_source:
         if not code_text.lstrip().startswith("/-!"):
             warnings_list.append("missing top-of-file module docstring (/-!)")
 
@@ -1253,12 +1256,12 @@ def _run_submit_preflight(
                 else:
                     official_checks[key] = {"configured": False}
                 continue
-            if existing_file is None and not code_text:
+            if not has_source:
                 official_checks[key] = {
                     "configured": True,
                     "passed": None,
                     "skipped": True,
-                    "reason": "no lean_code or file_path provided",
+                    "reason": "no non-empty proof source provided",
                 }
                 continue
             res = run_verifier_detail(
@@ -1276,6 +1279,7 @@ def _run_submit_preflight(
     out: dict[str, Any] = {
         "problem_id": pid,
         "mode": effective_mode,
+        "scope": "local_preflight",
         "passed": ready,
         "ready": ready,
         "errors": errors,
@@ -1283,7 +1287,8 @@ def _run_submit_preflight(
         "parsed_imports": parsed_imports,
         "preferred_route": "Site Queue (OMA_SUBMIT) or [batch] PR via tools/oma.sh — avoid opening 1-PR-per-proof to reduce GitHub gitmon throttling.",
         "checklist": [
-            "Verify problem is open, unflagged, and not already solved/claimed via lts_problem_state.",
+            "Verify the live problem state and check for competing PRs before claiming or submitting.",
+            "A local preflight pass is not an official submission verdict; follow the repository's verification workflow.",
             "No sorry, sorryAx, native_decide, #eval, unsafeBaseIO, or skipKernelTC.",
             "Theorem signature must match OMA.solution / OMA.disproof exactly.",
             "If using teammates' lemmas from Teamwork Mode, keep `-- uses board #<n> <lemma> · by @<handle>` comments for credit.",
