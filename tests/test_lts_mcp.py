@@ -4111,6 +4111,30 @@ The lemma below is prose, not a subgoal.
             self.assertEqual(valid["scope"], "local_preflight")
             self.assertTrue(any("competing PR" in step for step in valid["checklist"]))
 
+    def test_local_preflight_recognizes_module_docs_after_imports(self):
+        proof = "theorem example_calibration : True := trivial\n"
+        cases = [
+            ("/-! Leading documentation. -/\n" + proof, True),
+            ("import Mathlib.Data.Nat.Basic\n\n/-! Module description. -/\n" + proof, True),
+            ("-- Copyright\nimport Mathlib\nimport Foo.«123»\n\n/-! Module description. -/\n" + proof, True),
+            ("/- Copyright. /- Nested credit. -/ -/\nmodule\npublic import Mathlib\n"
+             "/-! Module description. -/\n" + proof, True),
+            ("module\r\nimport all Lean\r\n/-! Module description. -/\r\n" + proof, True),
+            ("import Mathlib\n\n/-- Declaration doc. -/\n" + proof, False),
+            ("import Mathlib\n\n/- An example of /-! nested prose -/ here. -/\n" + proof, False),
+            (proof + "/-! Later section. -/\n", False),
+            ("import Mathlib\n\n" + proof, False),
+        ]
+        for lean_code, has_doc in cases:
+            with self.subTest(lean_code=lean_code):
+                out = server_mod.handle_tool(
+                    "lts_submit_preflight", {"problem_id": "Fixture.1", "lean_code": lean_code},
+                    db_path=self.db_path, team_dir=self.team_dir,
+                )
+                warned = any("module docstring" in warning for warning in out["warnings"])
+                self.assertEqual(warned, not has_doc)
+                self.assertTrue(out["passed"])
+
     def test_pass2_dual_mode_preflight_zero_clone_and_comparator(self):
         # 1. Zero-clone OMA mode: no repo_dir, detects policy lint, imports, bloat, @Upstream.decl
         bad_lean = (

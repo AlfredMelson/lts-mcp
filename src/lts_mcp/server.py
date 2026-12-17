@@ -48,6 +48,7 @@ from .db import (
     http_get_json,
     http_get_json_conditional,
     http_get_text,
+    is_lean_preamble,
     parse_lean_imports,
     query_problems_page,
     query_review_candidates,
@@ -1125,10 +1126,11 @@ def _run_submit_preflight(
     is_worktree = _is_git_worktree(rd) if rd is not None else False
 
     if has_source:
-        if not code_text.lstrip().startswith("/-!"):
+        doc_prefix: list[str] = []
+        clean_code = strip_lean_comments(code_text, module_doc_prefix=doc_prefix)
+        if not doc_prefix or not is_lean_preamble(doc_prefix[0]):
             warnings_list.append("missing top-of-file module docstring (/-!)")
 
-        clean_code = strip_lean_comments(code_text)
         for m in _POLICY_TACTICS_RE.finditer(clean_code):
             errors.append(f"forbidden interactive tactic: {m.group(1)}")
         for m in _POLICY_AXIOMS_RE.finditer(clean_code):

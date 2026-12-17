@@ -1448,6 +1448,19 @@ def parse_lean_imports(text: str) -> list[str]:
     return [m.group(1) for m in _LEAN_IMPORT_RE.finditer(text)]
 
 
+def is_lean_preamble(text: str) -> bool:
+    """Recognize the usual module/prelude/import lines before a module docstring."""
+    for raw_line in text.splitlines():
+        line = raw_line.strip()
+        if not line or line in {"module", "prelude"}:
+            continue
+        # The Lean module header allows an optional `all` after `import`.
+        import_line = re.sub(r"^((?:(?:public|meta)[ \t]+)*import[ \t]+)all[ \t]+", r"\1", line)
+        if not _LEAN_IMPORT_RE.fullmatch(import_line):
+            return False
+    return True
+
+
 def detect_degraded_desk(payload: Any) -> bool:
     """Return True if a desk/status payload indicates degraded mode or an offline- lease prefix."""
     if not isinstance(payload, dict):
