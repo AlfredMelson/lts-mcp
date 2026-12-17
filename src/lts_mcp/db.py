@@ -1854,6 +1854,11 @@ def sync_corpus(
                     for k, v in new_etags.items():
                         meta_rows.append((k, v))
 
+                meta_rows.append(("review_sync_last_attempt", str(now)))
+                meta_rows.append(("review_sync_last_attempt_ok", "1" if reviews_synced else "0"))
+                if reviews_synced:
+                    meta_rows.append(("review_sync_last_success", str(now)))
+
             if review_counts is None:
                 existing_meta = conn.execute(
                     "SELECT value FROM meta WHERE key = 'review_counts_json'"

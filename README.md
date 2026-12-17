@@ -98,6 +98,13 @@ index. Missing prior-art mirrors can be refreshed from the `ops` role. An
 offline prior-art check without cached records reports `unknown`, not a clean
 result.
 
+In `lts_status`, `health.index.fresh` describes the problem index only.
+`health.review_data` separately describes the two review lists: `current`
+(both checked within the index-age threshold), `last_known` (an older
+complete check exists), `unavailable` (an attempt failed; no complete check
+recorded), or `unknown` (no attempt recorded). Skipping review downloads does
+not advance their timestamps.
+
 ### Real Lean 4 Kernel Verification
 
 `lts-mcp` ships a checked-in Lean kernel verifier wrapper (`lts-lean-verify` / `python3 -m lts_mcp.verifier`) pinned to the Lean toolchain in `lean-toolchain` (`leanprover/lean4:v4.33.1`). Install it with:
