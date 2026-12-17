@@ -91,6 +91,13 @@ lts-mcp --install-skills ~/.claude/skills   # or ~/.codex/skills, .cursor/skills
 lts-mcp --doctor                            # JSON health check (FTS5, DB, verifiers, skills SHA)
 ```
 
+A successful `--doctor` means the local runtime and selected role passed
+their checks; it does not mean the index is seeded or Lean is configured.
+Use `lts-index` with the same database setting as the MCP server to seed the
+index. Missing prior-art mirrors can be refreshed from the `ops` role. An
+offline prior-art check without cached records reports `unknown`, not a clean
+result.
+
 ### Real Lean 4 Kernel Verification
 
 `lts-mcp` ships a checked-in Lean kernel verifier wrapper (`lts-lean-verify` / `python3 -m lts_mcp.verifier`) pinned to the Lean toolchain in `lean-toolchain` (`leanprover/lean4:v4.33.1`). Install it with:
@@ -150,7 +157,7 @@ Hard Math, Physics, and Biology problems rarely yield to a single one-shot promp
   - **Full CI matrix:** Added GitHub Actions jobs for Python `3.10–3.14` (`python3 -I -W error`), real `lean-verify` integration tests, `ruff` + `mypy` + skills parity, and wheel build/install smoke tests.
 
 - **`v0.1.7` (Prior-Art Collision Checker, Stall Ledger & Negative Space — 27 Tools):**
-  - **Prior-art collision checker (`lts_prior_art_check`, `lts_prior_art_refresh`):** Check *before* claiming work whether a problem is already solved/formalized elsewhere (template case `erdos-530`, certified on Conjectures.io 2026-12-04, re-merged in LTS 2026-12-10). Tier-1 local mirrors (`erdosproblems.com` `problems.yaml`, LTS `/api/solved-elsewhere` + `open_review.json`, local `LTS_FC_DIR` `@[category research solved]`, Conjectures.io/Palomar drop-in JSON mirrors), Tier-2 opt-in 7-day cached live delta (MathOverflow/Math.SE answers & comments, arXiv, OpenAlex), and Tier-3 BM25 similarity. Returns advisory `collision: none|possible|confirmed` + `formalization_still_useful`.
+  - **Prior-art collision checker (`lts_prior_art_check`, `lts_prior_art_refresh`):** Check *before* claiming work whether a problem is already solved/formalized elsewhere (template case `erdos-530`, certified on Conjectures.io 2026-12-04, re-merged in LTS 2026-12-10). Tier-1 local mirrors (`erdosproblems.com` `problems.yaml`, LTS `/api/solved-elsewhere` + `open_review.json`, local `LTS_FC_DIR` `@[category research solved]`, Conjectures.io/Palomar drop-in JSON mirrors), Tier-2 opt-in 7-day cached live delta (MathOverflow/Math.SE answers & comments, arXiv, OpenAlex), and Tier-3 BM25 similarity. Returns advisory `collision: unknown|none|possible|confirmed` + `formalization_still_useful`.
   - **Stall ledger & structured negative space (`lts_stall_record`, `lts_stall_status`, `lts_negative_space`):** Detects effort collapse (losing streak, `diff=0` resubmit streak, token collapse) with advisory `continue`/`watch`/`refresh`/`reassign` guidance, graded Lean progress proxies (`sorry_count`/`goals_closed`), and deduplicated per-problem failed approaches so sibling agents stop re-walking the same graveyard.
 
 - **`v0.1.6` (HTTPS Proxy & Sandbox Egress Support):**

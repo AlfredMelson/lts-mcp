@@ -31,11 +31,12 @@ OpenAlex works search.
 Tier 3 -- BM25 similarity over mirror statement/title text, for statements
 arriving without a usable source id.
 
-Verdict schema: {collision: none|possible|confirmed, matches: [{source, id,
-status, url, similarity}], formalization_still_useful: bool, notes: [...]}.
+Verdict schema: {collision: unknown|none|possible|confirmed, matches: [{source, id,
+status, url, similarity}], formalization_still_useful: bool|null, notes: [...]}.
 ``formalization_still_useful`` is False only when a *formal* (Lean/certified)
 solution already exists; an informal literature solution still leaves the
-formalization worth doing.
+formalization worth doing. An offline check without cached records reports
+unknown with no recommendation.
 """
 
 from __future__ import annotations
@@ -661,6 +662,8 @@ def prior_art_check(
         for m in matches
     )
     collision = "confirmed" if confirmed else "possible" if possible else "none"
+    if not records and not live:
+        collision = "unknown"
     formal_done = any(
         m["status"] in FORMAL_STATUSES and m["similarity"] >= 0.85 for m in matches
     )
@@ -676,7 +679,7 @@ def prior_art_check(
         "ok": True,
         "collision": collision,
         "matches": matches,
-        "formalization_still_useful": not formal_done,
+        "formalization_still_useful": None if collision == "unknown" else not formal_done,
         "notes": notes,
         "mirrors": {
             "records": len(records),

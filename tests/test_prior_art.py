@@ -157,6 +157,12 @@ class PriorArtTests(unittest.TestCase):
         self.assertIn(out["collision"], ("possible", "confirmed"))
         self.assertTrue(any("sidon" in str(m).lower() or m["id"] == "erdos-530" for m in out["matches"]))
 
+    def test_empty_offline_mirrors_report_unknown(self):
+        out = prior_art_check(source_id="erdos-530", mirror_dir=self.mirror_dir / "empty")
+        self.assertEqual(out["collision"], "unknown")
+        self.assertIsNone(out["formalization_still_useful"])
+        self.assertEqual(out["matches"], [])
+
     def test_no_match(self):
         out = self.check(statement_text="quantum chromodynamics lattice gauge frobnicate xyzzy")
         self.assertEqual(out["collision"], "none")
