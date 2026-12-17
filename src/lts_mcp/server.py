@@ -238,7 +238,7 @@ TOOLS: list[dict[str, Any]] = [
     },
     {
         "name": "lts_submit_preflight",
-        "description": "Dual-mode, zero-clone-safe submission preflight (auto/oma/comparator): source-policy lint, Lean 4 import parsing, bloat heuristics, optional official checker hooks (LTS_OMA_LINT_CMD / LTS_BUNDLE_CHECK_CMD), and safe submission instructions." + _UNTRUSTED_HINT,
+        "description": "Run local Lean submission checks (auto/oma/comparator). Does not verify live submission eligibility or check science computation artifacts. Includes source-policy lint and optional checker hooks." + _UNTRUSTED_HINT,
         "annotations": _annot(read_only=True, idempotent=True, open_world=True),
         "inputSchema": {
             "type": "object",
@@ -1306,6 +1306,10 @@ def _run_submit_preflight(
         "scope": "local_preflight",
         "passed": ready,
         "ready": ready,
+        "submission_eligibility_checked": False,
+        "readiness_note": (
+            "passed and ready describe local Lean checks only. They do not establish claimability or eligibility to submit."
+        ),
         "errors": errors,
         "warnings": warnings_list,
         "parsed_imports": parsed_imports,

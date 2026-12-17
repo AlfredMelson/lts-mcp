@@ -167,9 +167,11 @@ Teamwork lemma `DONE` or submit it.
 
 **Submission preflight is local:** `lts_submit_preflight` can show the
 handoff checklist without a proof, but does not pass or report readiness
-until it has non-empty Lean source to check. A local pass covers only the
-checks performed in that call; it does not clear a claim, check competing
-PRs, or replace the official verification and submission workflow.
+until it has non-empty Lean source to check. The `ready` and `passed` fields
+describe this local check, not permission to submit:
+`submission_eligibility_checked` is always false. Check live problem state and
+competing PRs separately. For physics or biology computation artifacts, follow
+the individual challenge contract instead of this Lean preflight.
 
 **Contributors (editable install from source):**
 
