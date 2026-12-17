@@ -42,6 +42,32 @@ lts-index --max-pages 10 --fast-refresh
 
 #### Connect Your MCP Client
 
+**Codex CLI on macOS (research-only pilot):**
+
+You'll need Python 3.10+ and the local Codex CLI. Run `codex mcp list`
+first. If `lts-reviewer-pilot` is already registered, reuse it or choose a
+different name below; don't overwrite your existing setup.
+
+```bash
+PILOT="$HOME/.local/share/lts-reviewer-pilot"
+python3 -m venv "$PILOT/venv" &&
+"$PILOT/venv/bin/python" -m pip install --only-binary=:all: --no-deps 'lts-mcp==0.1.9' &&
+"$PILOT/venv/bin/lts-index" --db "$PILOT/corpus.sqlite" --max-pages 1 --workers 1 --no-reviews &&
+codex mcp add lts-reviewer-pilot --env LTS_DB="$PILOT/corpus.sqlite" -- "$PILOT/venv/bin/lts-mcp" --role reviewer
+```
+
+Open a **new local Codex session** using the same profile. Try: “Call
+`lts_status` with `live: false` and tell me how many problems are indexed. Then
+call `lts_problem_state` for `AgohGiuga.agoh_giuga` with `live: false` and show
+me its indexed title if present.” The sample indexed 200 problems on the
+tested Mac. If the example isn't in the sampled page, that's not a connection
+failure. No GitHub token or Lean install is needed for this smoke test.
+
+This deliberately skips the review lists and live checks. A successful
+lookup is not clearance to claim; follow the [STEP 0 checks](#operational-invariants-mandatory)
+before working on a problem. To unregister the pilot, run
+`codex mcp remove lts-reviewer-pilot`. This does not delete the index.
+
 **Claude Code:**
 
 ```bash
