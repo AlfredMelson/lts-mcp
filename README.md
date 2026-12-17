@@ -38,6 +38,8 @@ Seed your local SQLite index (~10s, zero Git clone):
 
 ```bash
 lts-index --max-pages 10 --fast-refresh
+# If you used uvx without installing, run the indexer the same way:
+uvx --from lts-mcp lts-index --max-pages 10 --fast-refresh
 ```
 
 #### Connect Your MCP Client

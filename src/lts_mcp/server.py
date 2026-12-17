@@ -1749,7 +1749,11 @@ def _handle_tool_inner(
             for row in rows:
                 row.pop("excerpt", None)
         if indexed_total == 0:
-            out["hint"] = "Local SQLite index is empty. Call lts_sync (e.g. max_pages=10) or lts_refresh_live first."
+            seed_kind = kind if kind in ("open", "known", "unformalized", "all") else "all"
+            out["hint"] = (
+                f"Local SQLite index is empty. Seed it with lts-index --kind {seed_kind} --max-pages 10 "
+                "using the same LTS_DB as the MCP server."
+            )
         return out
 
     if name == "lts_problem_state":
@@ -2641,7 +2645,8 @@ def _handle_tool_inner(
         }
         if not items:
             out["hint"] = (
-                "Local SQLite index is empty. Call lts_sync (e.g. kind='all', max_pages=10) or lts_refresh_live first."
+                "Local SQLite index is empty. Seed it with lts-index --kind all --max-pages 10 "
+                "using the same LTS_DB as the MCP server."
                 if indexed_total == 0
                 else "No solved unconfirmed review candidates found in local index. Try lts_sync(kind='all') or lts_refresh_live, or clear the source filter."
             )

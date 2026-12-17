@@ -299,7 +299,7 @@ class LtsMcpTests(unittest.TestCase):
         )
         empty_payload = json.loads(empty_find["result"]["content"][0]["text"])
         self.assertEqual(empty_payload["count"], 0)
-        self.assertIn("lts_sync", empty_payload.get("hint", ""))
+        self.assertIn("lts-index", empty_payload.get("hint", ""))
         self.assertIn("lts_team_create_plan", names)
         self.assertIn("lts_team_ratchet", names)
         self.assertEqual(len(TOOLS), 27)
@@ -325,6 +325,36 @@ class LtsMcpTests(unittest.TestCase):
         )
         payload = json.loads(call["result"]["content"][0]["text"])
         self.assertEqual(payload["indexed_problems"], 0)
+
+    def test_empty_index_guidance_can_seed_for_solver_and_reviewer_roles(self):
+        def call(name, role, **args):
+            reply = dispatch_rpc(
+                {"jsonrpc": "2.0", "id": 1, "method": "tools/call",
+                 "params": {"name": name, "arguments": args}},
+                self.db_path, self.team_dir, role=role,
+            )["result"]
+            self.assertFalse(reply.get("isError"), reply)
+            return json.loads(reply["content"][0]["text"])
+
+        for name, role, kind in (("lts_find_problems", "solver", "open"), ("lts_review_next", "reviewer", "all")):
+            with self.subTest(role=role):
+                empty = call(name, role)
+                self.assertEqual(empty["count"], 0)
+                self.assertIn(f"lts-index --kind {kind}", empty["hint"])
+                self.assertIn("LTS_DB", empty["hint"])
+                self.assertNotIn("lts_sync", empty["hint"])
+                self.assertNotIn("lts_refresh_live", empty["hint"])
+
+        known = call("lts_find_problems", "solver", kind="known")
+        self.assertIn("lts-index --kind known", known["hint"])
+
+        with closing(connect(self.db_path)) as conn:
+            upsert_problems(conn, [{"id": "Open.A", "kind": "open", "title": "Already indexed"}])
+        self.assertNotIn("hint", call("lts_find_problems", "solver"))
+        no_review_candidates = call("lts_review_next", "reviewer")
+        self.assertEqual(no_review_candidates["count"], 0)
+        self.assertIn("No solved unconfirmed review candidates", no_review_candidates["hint"])
+        self.assertIn("lts_refresh_live", no_review_candidates["hint"])
 
     def test_fts5_query_safety_special_ids_symbols_and_kind_all(self):
         items = [
