@@ -64,6 +64,7 @@ from .teamwork import (
     run_verifier_detail,
     strip_lean_comments,
 )
+from .prior_art import prior_art_check, refresh_mirrors
 from .update import check_for_update, compute_skills_tree_sha, install_skills, run_self_update
 
 PROTOCOL_VERSION = "2024-11-05"
@@ -109,6 +110,8 @@ _UNTRUSTED_OUTPUT_TOOLS = frozenset(
         "lts_stall_record",
         "lts_stall_status",
         "lts_negative_space",
+        "lts_prior_art_check",
+        "lts_prior_art_refresh",
     }
 )
 
@@ -417,6 +420,26 @@ TOOLS: list[dict[str, Any]] = [
         },
     },
     {
+        "name": "lts_prior_art_check",
+        "description": "Prior-art collision check BEFORE claiming work: is this problem already solved/formalized elsewhere? Tier-1 local mirrors (erdosproblems status, LTS solved-elsewhere/open_review, formal-conjectures solved tags, Conjectures.io/Palomar drop-ins) joined by source_id, BM25 over mirror text, optional live delta (MathOverflow/Math.SE answers+comments, arXiv, OpenAlex). Returns collision none|possible|confirmed + formalization_still_useful. Advisory only." + _UNTRUSTED_HINT,
+        "annotations": _annot(read_only=True, idempotent=True, open_world=True),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "statement_text": {"type": "string", "default": "", "description": "Informal statement text (or Lean statement) to match against mirrors/live sources."},
+                "source_id": {"type": "string", "default": "", "description": "Problem id for exact mirror join, e.g. 'erdos-530', 'mo-452140'."},
+                "live": {"type": "boolean", "default": False, "description": "Also query live free endpoints (SE/arXiv/OpenAlex), disk-cached 7d."},
+                "limit": {"type": "integer", "default": 10, "description": "Max matches (1-20)."},
+            },
+        },
+    },
+    {
+        "name": "lts_prior_art_refresh",
+        "description": "Refresh Tier-1 prior-art mirrors (erdosproblems problems.yaml, LTS solved-elsewhere + open_review.json; formal-conjectures if LTS_FC_DIR set; Conjectures.io/Palomar drop-in JSON preserved). Per-source failures keep stale records and are reported." + _UNTRUSTED_HINT,
+        "annotations": _annot(read_only=False, idempotent=True, open_world=True),
+        "inputSchema": {"type": "object", "properties": {}},
+    },
+    {
         "name": "lts_wiki_search",
         "description": "Search the 2.47M-declaration Left to Solve Lean 4 Knowledge Graph (wiki.lefttosolve.com) for reusable lemmas, definitions, and proof patterns." + _UNTRUSTED_HINT,
         "annotations": _annot(read_only=True, idempotent=True, open_world=True),
@@ -511,11 +534,11 @@ TOOLS: list[dict[str, Any]] = [
 ALL_TOOL_NAMES: frozenset[str] = frozenset(t["name"] for t in TOOLS)
 
 ROLE_TOOLS: dict[str, frozenset[str]] = {
-    "solver": frozenset({"lts_find_problems", "lts_triage_batch", "lts_problem_state", "lts_check_competing_prs", "lts_wiki_search", "lts_wiki_decl", "lts_wiki_unlocks", "lts_wiki_dossier", "lts_submit_preflight", "lts_team_ratchet", "lts_stall_record", "lts_stall_status", "lts_negative_space"}),
-    "reviewer": frozenset({"lts_review_next", "lts_problem_state", "lts_wiki_decl", "lts_wiki_search", "lts_wiki_dossier", "lts_check_competing_prs", "lts_status"}),
-    "team": frozenset({"lts_wiki_frontier", "lts_wiki_dossier", "lts_problem_state", "lts_team_create_plan", "lts_team_status", "lts_team_claim_lemma", "lts_team_post_result", "lts_team_ratchet", "lts_team_export_plan", "lts_ci_snapshot", "lts_stall_record", "lts_stall_status", "lts_negative_space"}),
-    "science": frozenset({"lts_science_problems", "lts_status", "lts_problem_state", "lts_wiki_dossier", "lts_triage_batch", "lts_team_create_plan", "lts_team_status", "lts_team_claim_lemma", "lts_team_post_result", "lts_team_ratchet", "lts_submit_preflight", "lts_stall_record", "lts_stall_status", "lts_negative_space"}),
-    "ops": frozenset({"lts_status", "lts_sync", "lts_refresh_live", "lts_triage_batch", "lts_check_competing_prs", "lts_ci_snapshot"}),
+    "solver": frozenset({"lts_find_problems", "lts_triage_batch", "lts_problem_state", "lts_check_competing_prs", "lts_wiki_search", "lts_wiki_decl", "lts_wiki_unlocks", "lts_wiki_dossier", "lts_submit_preflight", "lts_team_ratchet", "lts_stall_record", "lts_stall_status", "lts_negative_space", "lts_prior_art_check"}),
+    "reviewer": frozenset({"lts_review_next", "lts_problem_state", "lts_wiki_decl", "lts_wiki_search", "lts_wiki_dossier", "lts_check_competing_prs", "lts_status", "lts_prior_art_check"}),
+    "team": frozenset({"lts_wiki_frontier", "lts_wiki_dossier", "lts_problem_state", "lts_team_create_plan", "lts_team_status", "lts_team_claim_lemma", "lts_team_post_result", "lts_team_ratchet", "lts_team_export_plan", "lts_ci_snapshot", "lts_stall_record", "lts_stall_status", "lts_negative_space", "lts_prior_art_check"}),
+    "science": frozenset({"lts_science_problems", "lts_status", "lts_problem_state", "lts_wiki_dossier", "lts_triage_batch", "lts_team_create_plan", "lts_team_status", "lts_team_claim_lemma", "lts_team_post_result", "lts_team_ratchet", "lts_submit_preflight", "lts_stall_record", "lts_stall_status", "lts_negative_space", "lts_prior_art_check"}),
+    "ops": frozenset({"lts_status", "lts_sync", "lts_refresh_live", "lts_triage_batch", "lts_check_competing_prs", "lts_ci_snapshot", "lts_prior_art_refresh", "lts_prior_art_check"}),
 }
 
 
@@ -1899,6 +1922,17 @@ def _handle_tool_inner(
             limit=max(1, min(_opt_int(args, "limit", 20), 100)),
             team_dir=team_dir,
         )
+
+    if name == "lts_prior_art_check":
+        return prior_art_check(
+            statement_text=_opt_str(args, "statement_text", ""),
+            source_id=_opt_str(args, "source_id", ""),
+            live=_opt_bool(args, "live", False),
+            limit=max(1, min(_opt_int(args, "limit", 10), 20)),
+        )
+
+    if name == "lts_prior_art_refresh":
+        return refresh_mirrors()
 
     if name == "lts_wiki_search":
         query = _require_str(args, "query")

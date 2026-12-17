@@ -202,7 +202,7 @@ class LtsMcpTests(unittest.TestCase):
         self.assertIn("lts_sync", empty_payload.get("hint", ""))
         self.assertIn("lts_team_create_plan", names)
         self.assertIn("lts_team_ratchet", names)
-        self.assertEqual(len(TOOLS), 25)
+        self.assertEqual(len(TOOLS), 27)
         self.assertIn("lts_ci_snapshot", names)
         self.assertIn("lts_check_competing_prs", names)
         self.assertIn("lts_triage_batch", names)
@@ -3143,7 +3143,7 @@ The lemma below is prose, not a subgoal.
 
     def test_role_profiles_annotations_and_content_length_stdio_framing(self):
         # Role profile counts & memberships
-        self.assertEqual(len(ROLE_TOOLS["science"]), 14)
+        self.assertEqual(len(ROLE_TOOLS["science"]), 15)
         self.assertEqual(
             ROLE_TOOLS["science"],
             {
@@ -3161,20 +3161,21 @@ The lemma below is prose, not a subgoal.
                 "lts_stall_record",
                 "lts_stall_status",
                 "lts_negative_space",
+                "lts_prior_art_check",
             },
         )
-        self.assertEqual(len(ROLE_TOOLS["solver"]), 13)
+        self.assertEqual(len(ROLE_TOOLS["solver"]), 14)
         self.assertIn("lts_wiki_decl", ROLE_TOOLS["solver"])
         self.assertIn("lts_wiki_dossier", ROLE_TOOLS["solver"])
-        self.assertEqual(len(ROLE_TOOLS["reviewer"]), 7)
+        self.assertEqual(len(ROLE_TOOLS["reviewer"]), 8)
         self.assertIn("lts_wiki_search", ROLE_TOOLS["reviewer"])
         self.assertIn("lts_wiki_dossier", ROLE_TOOLS["reviewer"])
-        self.assertEqual(len(ROLE_TOOLS["team"]), 13)
+        self.assertEqual(len(ROLE_TOOLS["team"]), 14)
         self.assertIn("lts_wiki_dossier", ROLE_TOOLS["team"])
-        self.assertEqual(len(ROLE_TOOLS["ops"]), 6)
+        self.assertEqual(len(ROLE_TOOLS["ops"]), 8)
 
         # Annotations on all 25 tools + untrusted-data description suffix on external tools
-        self.assertEqual(len(TOOLS), 25)
+        self.assertEqual(len(TOOLS), 27)
         read_only_expected = {
             "lts_status",
             "lts_find_problems",
@@ -3194,6 +3195,7 @@ The lemma below is prose, not a subgoal.
             "lts_ci_snapshot",
             "lts_stall_status",
             "lts_negative_space",
+            "lts_prior_art_check",
         }
         for tool in TOOLS:
             annot = tool.get("annotations")
@@ -4707,7 +4709,7 @@ The lemma below is prose, not a subgoal.
 
     def test_trust_boundary_annotations_untrusted_all_22_and_skeleton_cap(self):
         # All 22/22 tools emit untrusted_content=True and carry _UNTRUSTED_HINT
-        self.assertEqual(len(TOOLS), 25)
+        self.assertEqual(len(TOOLS), 27)
         self.assertEqual(server_mod._UNTRUSTED_OUTPUT_TOOLS, {t["name"] for t in TOOLS})
 
         tools_by_name = {t["name"]: t for t in TOOLS}
