@@ -35,6 +35,7 @@ from .db import (
     ProblemSortKey,
     _slim_stats_payload,
     _summarize_ledger,
+    _validate_ledger,
     cached_live_get_json,
     check_upstream_fc_prs,
     connect,
@@ -189,7 +190,11 @@ TOOLS: list[dict[str, Any]] = [
     },
     {
         "name": "lts_refresh_live",
-        "description": "Call before picking a new problem batch when the local index already exists; refreshes solved IDs, live agent counts, solved-elsewhere literature reports, and merger ledger in ~1-2s without re-syncing problem metadata." + _UNTRUSTED_HINT,
+        "description": (
+            "Refresh solved IDs, live agent counts, literature reports, the merger ledger and handback history "
+            "without re-syncing problem metadata. Check all_requested_feeds_ok for complete success; "
+            "ok covers the core feeds only."
+        ) + _UNTRUSTED_HINT,
         "annotations": _annot(read_only=False, idempotent=True, open_world=True),
         "inputSchema": {
             "type": "object",
@@ -1569,7 +1574,8 @@ def _handle_tool_inner(
                     f"{site}/api/ledger",
                     ttl_seconds=0.0,
                     timeout=10.0,
-                    transform=lambda raw: _summarize_ledger(raw) if isinstance(raw, dict) else raw,
+                    validate=_validate_ledger,
+                    transform=_summarize_ledger,
                     _http_get_conditional=ledger_cond_fn,
                     _http_get_json=ledger_json_fn,
                 )

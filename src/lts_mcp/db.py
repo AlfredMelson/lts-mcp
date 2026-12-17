@@ -1534,16 +1534,27 @@ def _sync_lock(db_path: Path) -> Iterator[None]:
                     lock_file.close()
 
 
+def _validate_ledger(doc: Any) -> None:
+    def is_count(value: Any) -> bool:
+        return type(value) is int and value >= 0
+
+    if not isinstance(doc, dict) or not is_count(doc.get("count")):
+        raise ValueError("invalid /api/ledger response: expected a non-negative integer count")
+    if "kinds" in doc and (
+        not isinstance(doc["kinds"], dict) or not all(is_count(value) for value in doc["kinds"].values())
+    ):
+        raise ValueError("invalid /api/ledger response: expected non-negative integer kind counts")
+    for field in ("latest_merge", "latestMerge"):
+        if doc.get(field) is not None and not isinstance(doc[field], str):
+            raise ValueError("invalid /api/ledger response: expected a string or null merge timestamp")
+
+
 def _summarize_ledger(ledger_doc: dict[str, Any]) -> dict[str, Any]:
-    summary: dict[str, Any] = {
+    return {
         k: ledger_doc[k]
         for k in ("latest_merge", "latestMerge", "count", "kinds")
         if k in ledger_doc
     }
-    if not summary:
-        summary = {"keys": list(ledger_doc.keys())[:10]}
-    return summary
-
 
 def refresh_fast(
     db_path: Path = DEFAULT_DB,
@@ -1568,16 +1579,15 @@ def refresh_fast(
                     last_ns = int(raw_ns)
                 except (ValueError, TypeError):
                     last_ns = 0
+                cached_ledger: dict[str, Any] | None = None
                 if last_ns > 0 and (time.time_ns() - last_ns) < int(ttl_seconds) * 1_000_000_000:
-                    cached_ledger: dict[str, Any] | None = None
-                    raw_ledger = meta.get("ledger_json")
-                    if raw_ledger:
-                        try:
-                            parsed_ledger = json.loads(raw_ledger)
-                            if isinstance(parsed_ledger, dict):
-                                cached_ledger = _summarize_ledger(parsed_ledger)
-                        except (ValueError, TypeError):
-                            cached_ledger = None
+                    try:
+                        parsed_ledger = json.loads(meta.get("ledger_json") or "null")
+                        _validate_ledger(parsed_ledger)
+                        cached_ledger = _summarize_ledger(parsed_ledger)
+                    except (ValueError, TypeError):
+                        pass
+                if cached_ledger is not None:
                     try:
                         refreshed_at = int(meta.get("last_fast_refresh") or (last_ns // 1_000_000_000))
                     except (ValueError, TypeError):
@@ -1585,6 +1595,7 @@ def refresh_fast(
                     coalesced: dict[str, Any] = {
                         "ok": True,
                         "coalesced": True,
+                        "all_requested_feeds_ok": True,
                         "db_path": str(db_path),
                         "refreshed_at": refreshed_at,
                         "fetched_at": float(refreshed_at),
@@ -1599,6 +1610,7 @@ def refresh_fast(
                         # The coalesced core refresh may not have requested this feed.
                         with closing(connect(db_path)) as conn:
                             gy = refresh_graveyard(conn, base_url=site, ttl_seconds=float(ttl_seconds))
+                        coalesced["all_requested_feeds_ok"] = bool(gy.get("ok"))
                         coalesced["graveyard_count"] = gy.get("graveyard_count", 0)
                         coalesced["stale"] = bool(gy.get("stale"))
                         coalesced["fetched_at"] = max(coalesced["fetched_at"], gy.get("fetched_at", 0))
@@ -1621,24 +1633,28 @@ def refresh_fast(
             if not isinstance(doc, dict) or not isinstance(doc.get("reports"), dict):
                 raise ValueError("invalid /api/solved-elsewhere response: expected a reports object")
 
-        def _fetch_dict(endpoint: str) -> dict[str, Any] | None:
-            try:
-                doc = http_get_json(f"{site}{endpoint}")
-                if not isinstance(doc, dict):
-                    raise ValueError(f"invalid JSON object from {endpoint}")
-                return doc
-            except (urllib.error.URLError, ValueError, OSError) as exc:
-                if isinstance(exc, urllib.error.HTTPError):
-                    exc.close()
-                errors[endpoint] = str(exc)
-                return None
-
-        ledger_doc = _fetch_dict("/api/ledger")
-
         gy_res: dict[str, Any] | None = None
         stale_any = False
         fetched_timestamps: list[float] = []
         with closing(connect(db_path)) as conn:
+            ledger_res = cached_live_get_json(
+                conn,
+                f"ledger:{site}",
+                f"{site}/api/ledger",
+                ttl_seconds=0.0,
+                force_refresh=force,
+                timeout=10.0,
+                validate=_validate_ledger,
+                transform=_summarize_ledger,
+            )
+            if ledger_res["status"] in ("error", "stale_fallback") and ledger_res["warning"]:
+                errors["/api/ledger"] = ledger_res["warning"]
+            stale_any = bool(ledger_res["stale"])
+            if ledger_res["fetched_at"]:
+                fetched_timestamps.append(float(ledger_res["fetched_at"]))
+            if isinstance(ledger_res["data"], dict):
+                ledger_summary = _summarize_ledger(ledger_res["data"])
+
             map_res = cached_live_get_json(
                 conn,
                 f"map:{site}",
@@ -1693,14 +1709,14 @@ def refresh_fast(
             else:
                 # Preserve the last successful timestamp, but don't coalesce a partial snapshot.
                 conn.execute("DELETE FROM meta WHERE key = 'last_live_refresh_site'")
-            if ledger_doc is not None:
-                meta_rows.append(("ledger_json", json.dumps(ledger_doc, ensure_ascii=False)))
-                ledger_summary = _summarize_ledger(ledger_doc)
+            if ledger_summary is not None and not ledger_res["stale"]:
+                meta_rows.append(("ledger_json", json.dumps(ledger_summary, ensure_ascii=False)))
             conn.executemany("INSERT OR REPLACE INTO meta(key, value) VALUES (?, ?)", meta_rows)
             conn.commit()
 
         out: dict[str, Any] = {
             "ok": not errors,
+            "all_requested_feeds_ok": not errors and (gy_res is None or bool(gy_res.get("ok"))),
             "db_path": str(db_path),
             "refreshed_at": now,
             "fetched_at": max(fetched_timestamps) if fetched_timestamps else float(now),

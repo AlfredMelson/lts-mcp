@@ -1411,7 +1411,8 @@ The lemma below is prose, not a subgoal.
                     "SELECT value FROM meta WHERE key = 'last_live_refresh_ns'"
                 ).fetchone()[0]
                 cache = [tuple(row) for row in conn.execute(
-                    "SELECT cache_key, etag, payload_json, fetched_at FROM live_endpoint_cache ORDER BY cache_key"
+                    "SELECT cache_key, etag, payload_json, fetched_at FROM live_endpoint_cache "
+                    "WHERE cache_key LIKE 'map:%' OR cache_key LIKE 'solved-elsewhere:%' ORDER BY cache_key"
                 )]
                 return row["live_agents"], row["solved_elsewhere"], timestamp, cache
 
@@ -5621,6 +5622,8 @@ The lemma below is prose, not a subgoal.
                 return {"reports": {}}, '"se1"', False
             if url.endswith("/api/graveyard"):
                 return {"problems": [{"problem_id": "G.1", "total_handbacks": 2}]}, '"g1"', False
+            if url.endswith("/api/ledger"):
+                return {"count": 1}, '"l1"', False
             raise AssertionError(url)
 
         with (
@@ -5639,6 +5642,7 @@ The lemma below is prose, not a subgoal.
             self.assertTrue(rf2["ok"])
             self.assertFalse(rf2["stale"])
 
+        self.assertIn(("ledger", '"l1"'), live_etags)
         self.assertIn(("map", '"m1"'), live_etags)
         self.assertIn(("solved-elsewhere", '"se1"'), live_etags)
         self.assertIn(("graveyard", '"g1"'), live_etags)
