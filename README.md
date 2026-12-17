@@ -411,7 +411,7 @@ Key environment variables:
 | `lts_submit_preflight` | `read-only` | Safe Site Queue (`OMA_SUBMIT`) / `[batch]` route, built-in lint, optional `LTS_VERIFY_CMD` kernel check / `LTS_OMA_LINT_CMD` / `LTS_BUNDLE_CHECK_CMD` |
 | `lts_check_competing_prs` | `read-only` | STEP 0 GitHub Search Issues check for open PRs (`verified: true` required) |
 | `lts_triage_batch` | `read-only` | Fail-closed STEP 0 batch triage for 1–6 IDs in 1 query (overflow split + 20s SQLite cache); reports index freshness (`index_stale`), optional `verify_live`, and `prior_art` verdicts (`prior_art_confirmed`) |
-| `lts_science_problems` | `read-only` | Query `/api/physics` (68) or `/api/biology` (49) challenges |
+| `lts_science_problems` | `read-only` | Browse physics or biology challenges and follow links to separately search the official repositories for open evidence PRs. Catalogue status is not a pending-PR check. |
 | `lts_team_create_plan` | `write (local)` | Create or merge multi-head Teamwork plan (`PLAN:` block or structured `lemmas`) |
 | `lts_team_status` | `read-only` | Inspect open/claimed/proved lemmas (expired leases auto-normalized) + dead ends |
 | `lts_team_claim_lemma` | `write (local)` | Acquire time-leased subgoal claim (`flock` + monotonic `claim_epoch`) + `stall`/prior-art advisory |
