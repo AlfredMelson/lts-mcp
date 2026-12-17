@@ -178,6 +178,17 @@ Hard Math, Physics, and Biology problems rarely yield to a single one-shot promp
 
 ---
 
+### What a Teamwork export verifies
+
+Without a configured verifier, locally linted proof text remains shareable
+under `draft_proofs`, with its author, but is not included in the exported
+`DONE:` posts or proof assembly. Export records the result of the configured
+verifier for the saved proof text; enable the pinned Lean verifier for a
+kernel check. Existing plans without that verification record are drafts for
+export purposes. An original author can post the same proof again with the
+verifier configured to recheck it without changing their credit. This is
+local provenance in the shared plan, not an official submission verdict.
+
 ### Security & Protocol Guarantee
 
 - **Apache-2.0, zero runtime dependencies:** Pure Python 3.10+ standard library (`dependencies = []`) — inspectable, auditable, no supply-chain bloat.

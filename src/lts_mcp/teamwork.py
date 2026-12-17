@@ -13,6 +13,7 @@ try:
     import fcntl
 except ImportError:  # pragma: no cover - Windows fallback
     fcntl = None  # type: ignore[assignment]
+import hashlib
 import json
 import os
 import re
@@ -707,6 +708,8 @@ def get_plan_status(problem_id: str, team_dir: Path = DEFAULT_TEAM_DIR) -> dict[
     now = int(time.time())
     for item in plan.get("lemmas", []):
         item.setdefault("lane", "prove")
+        if item.get("status") == "proved":
+            item["verification_status"] = "verified" if _proof_verified(item) else "unverified"
         if item.get("status") == "claimed" and int(item.get("lease_until") or 0) <= now:
             item["status"] = "open"
             item["lease_expired"] = True
@@ -957,8 +960,13 @@ def post_result(
                 if item["name"] == lemma_name:
                     if _is_stale_epoch(item, claim_epoch):
                         return {"ok": False, "error": "stale claim_epoch: lease expired or claimed by another agent"}
-                    if item["status"] == "proved":
-                        return {"ok": False, "error": f"lemma {lemma_name} already proved by @{item['proved_by']}"}
+                    rechecking = item["status"] == "proved"
+                    if rechecking and (
+                        _proof_verified(item)
+                        or item.get("proved_by") != author
+                        or item.get("lean_code") != lean_code.strip()
+                    ):
+                        return {"ok": False, "error": f"lemma {lemma_name} already recorded by @{item['proved_by']}"}
                     if (
                         item["status"] == "claimed"
                         and item["claimed_by"] != author
@@ -975,13 +983,20 @@ def post_result(
                             "error": "Lean proof header does not match the planned lemma statement",
                             "lint_errors": header_errors,
                         }
-                    verify_error = _run_verify_cmd(lean_code)
+                    verify_error, verified_digest = _check_lean_proof(lean_code.strip())
                     if verify_error is not None:
                         return {
                             "ok": False,
                             "error": "Lean proof failed LTS_VERIFY_CMD verification",
                             "verify_error": verify_error,
                         }
+                    if rechecking:
+                        if verified_digest is None:
+                            return {"ok": False, "error": "A configured verifier must pass to recheck a stored draft"}
+                        item["verified_lean_sha256"] = verified_digest
+                        _save_plan_unlocked(plan, team_dir)
+                        return {"ok": True, "recorded": "lemma", "lemma": item}
+                    item["verified_lean_sha256"] = verified_digest
                     item["status"] = "proved"
                     item["proved_by"] = author
                     item["proved_at"] = now
@@ -1172,11 +1187,29 @@ def _run_verifier_cmd(env_var: str, content: str, suffix: str) -> str | None:
     return str(res.get("error") or f"{env_var} failed")
 
 
+def _check_lean_proof(lean_code: str) -> tuple[str | None, str | None]:
+    """Return a verification error or the digest of the exact checked text."""
+    result = run_verifier_detail("LTS_VERIFY_CMD", content=lean_code)
+    if result is None:
+        if strict_verifier_required():
+            return "verifier_unconfigured: LTS_VERIFY_CMD is required when LTS_REQUIRE_VERIFIER=1", None
+        return None, None
+    if result.get("passed") is not True:
+        return str(result.get("error") or "LTS_VERIFY_CMD failed"), None
+    return None, hashlib.sha256(lean_code.encode("utf-8")).hexdigest()
+
+
 def _run_verify_cmd(lean_code: str) -> str | None:
-    """Run optional `LTS_VERIFY_CMD` on a temporary `.lean` file; return error tail on failure, else None."""
-    if strict_verifier_required() and not (os.environ.get("LTS_VERIFY_CMD") or "").strip():
-        return "verifier_unconfigured: LTS_VERIFY_CMD is required when LTS_REQUIRE_VERIFIER=1"
-    return _run_verifier_cmd("LTS_VERIFY_CMD", lean_code, ".lean")
+    return _check_lean_proof(lean_code)[0]
+
+
+def _proof_verified(item: dict[str, Any]) -> bool:
+    code = item.get("lean_code")
+    digest = item.get("verified_lean_sha256")
+    return (
+        item.get("status") == "proved" and isinstance(code, str) and bool(code)
+        and bool(digest) and hashlib.sha256(code.encode("utf-8")).hexdigest() == digest
+    )
 
 
 def _run_bound_verify_cmd(
@@ -1335,6 +1368,7 @@ def record_ratchet(
         lint_errors: list[str] = []
         verify_error: str | None = None
         witness_verified = False
+        verified_digest: str | None = None
 
         if mode == "lean_proof" and cleaned_code:
             assert sorry_count is not None
@@ -1350,7 +1384,7 @@ def record_ratchet(
             if lint_errors:
                 decision = "discard"
             elif decision == "keep" and sorry_count == 0:
-                verify_error = _run_verify_cmd(lean_code)
+                verify_error, verified_digest = _check_lean_proof(cleaned_code)
                 if verify_error is not None:
                     decision = "discard"
         elif mode != "lean_proof" and decision == "keep":
@@ -1418,6 +1452,7 @@ def record_ratchet(
             target["proved_by"] = author
             target["proved_at"] = now
             target["lean_code"] = cleaned_code
+            target["verified_lean_sha256"] = verified_digest
             target["claimed_by"] = None
             target["lease_until"] = 0
 
@@ -1497,8 +1532,8 @@ def _build_reduction_lean(problem_id: str, lemmas: list[dict[str, Any]]) -> str:
         f"/-! LTS Reduction skeleton for `{problem_id}` (`reductions/{problem_id}.R.lean`). -/",
         f"-- Auto-generated from Teamwork plan for {problem_id}",
     ]
-    open_items = [x for x in lemmas if x.get("status") != "proved"]
-    proved_items = [x for x in lemmas if x.get("status") == "proved" and x.get("lean_code")]
+    open_items = [x for x in lemmas if not _proof_verified(x)]
+    proved_items = [x for x in lemmas if _proof_verified(x)]
 
     if proved_items:
         lines.append("")
@@ -1545,17 +1580,25 @@ def export_lts_board(problem_id: str, team_dir: Path = DEFAULT_TEAM_DIR) -> dict
     plan_lines = [f"PLAN: {head_strat}"]
     done_blocks: list[str] = []
     done_cmds: list[str] = []
+    drafts: list[dict[str, Any]] = []
     lean_parts: list[str] = [f"-- Multi-head assembly for {problem_id}"]
 
     for item in plan["lemmas"]:
         suffix = f" -- {item['detail']}" if item.get("detail") else ""
         plan_lines.append(f"- lemma {item['name']} {item['statement']}{suffix}")
-        if item["status"] == "proved" and item.get("lean_code"):
+        if _proof_verified(item):
             done_blocks.append(f"DONE: board #{item['index']} {item['name']}\n{item['lean_code']}")
             done_cmds.append(f"tools/oma.sh done {problem_id} {item['index']} -")
             lean_parts.append(f"-- uses board #{item['index']} {item['name']} · by @{item['proved_by']}\n{item['lean_code']}")
+        elif item["status"] == "proved" and item.get("lean_code"):
+            drafts.append({
+                "lemma_name": item["name"],
+                "author": item["proved_by"],
+                "lean_code": item["lean_code"],
+                "verification_status": "unverified",
+            })
 
-    proved = sum(1 for x in plan["lemmas"] if x["status"] == "proved")
+    proved = len(done_blocks)
     reduction_lean = _build_reduction_lean(problem_id, plan["lemmas"])
     return {
         "ok": True,
@@ -1563,6 +1606,7 @@ def export_lts_board(problem_id: str, team_dir: Path = DEFAULT_TEAM_DIR) -> dict
         "progress": f"{proved}/{len(plan['lemmas'])} lemmas proved",
         "lts_plan_post": "\n".join(plan_lines),
         "lts_done_posts": done_blocks,
+        "draft_proofs": drafts,
         "assembled_lean": "\n\n".join(lean_parts) + "\n",
         "reduction_lean": reduction_lean,
         "oma_commands": {
@@ -1604,7 +1648,11 @@ def render_markdown(plan: dict[str, Any]) -> str:
         lines.append(
             f"- [ ] #{item['index']} `{item['name']}` — **{st}**{who}: `{item['statement']}`{ratchet_suffix}"
             if item["status"] != "proved"
-            else f"- [x] #{item['index']} `{item['name']}` — **proved**{who}: `{item['statement']}`{ratchet_suffix}"
+            else (
+                f"- [{'x' if _proof_verified(item) else ' '}] #{item['index']} `{item['name']}` — "
+                f"**{'verified' if _proof_verified(item) else 'draft (unverified)'}**{who}: "
+                f"`{item['statement']}`{ratchet_suffix}"
+            )
         )
     lines.append("")
     if plan.get("dead_ends"):
