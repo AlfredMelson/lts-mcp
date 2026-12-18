@@ -2583,6 +2583,9 @@ def _handle_tool_inner(
             ):
                 search = urllib.parse.urlencode({"q": f'is:pr is:open in:title "{evidence_id}"'})
                 entry["open_evidence_prs_url"] = f"https://github.com/{evidence_repo}/pulls?{search}"
+                brief_url = f"{site}/{domain}/p/{evidence_id}/agent.txt"
+                if p.get("brief") == brief_url:
+                    entry["brief_url"] = brief_url
             items.append(entry)
         return {
             "domain": domain,
