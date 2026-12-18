@@ -448,6 +448,14 @@ Composable packs: `--packs core,prover` (or `LTS_PACKS`); `core` (STEP 0: `lts_s
 | `lts_review_next` | `read-only` | Pull highest-difficulty solved, unconfirmed, unflagged problems for statement-fidelity audit |
 | `lts_ci_snapshot` | `read-only` | Compact CI run/job/artifact snapshot (`run_id`, `elapsed_s`, `artifacts`, timeout notice) |
 
+With `include_skeleton: true`, `statement_sha256` and its alias `sha256`
+describe the full retrieved UTF-8 source at `statement_lean_path`, not the preview
+slice or an individual nested step. For a nested step, that path is the owning
+reduction file, which may contain sibling hypotheses. The response declares this
+with `statement_sha256_scope: "full_source_file_utf8"`. If the upstream fetch is
+capped, the digests and their scope are `null`; paging an otherwise complete
+fetch does not change the digest.
+
 ### Inspect competing PR files
 
 For batches, call `lts_check_competing_prs` with file inspection enabled. For example:
