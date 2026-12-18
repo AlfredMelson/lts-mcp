@@ -1944,7 +1944,11 @@ def _handle_tool_inner(
                     if (
                         site == "https://lefttosolve.com" and repo.lower() == "lefttosolve2/open-math-agents"
                         and isinstance(source_file, str) and len(source_file) <= 500
-                        and re.fullmatch(r"FormalConjectures/(?:[A-Za-z0-9_-]+/)*[A-Za-z0-9_-]+\.lean", source_file)
+                        and re.fullmatch(
+                            r"FormalConjectures/(?:Arxiv/[0-9]{4}\.[0-9]{4,5}/)?"
+                            r"(?:[A-Za-z0-9_-]+/)*[A-Za-z0-9_-]+\.lean",
+                            source_file,
+                        )
                         and isinstance(upstream_commit, str) and re.fullmatch(r"[a-fA-F0-9]{40}", upstream_commit)
                     ):
                         out["upstream_lean_reference_url"] = (
