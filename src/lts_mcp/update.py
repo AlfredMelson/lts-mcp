@@ -8,6 +8,7 @@ import os
 import sqlite3
 import subprocess
 import sys
+import sysconfig
 import tempfile
 import time
 import urllib.error
@@ -373,7 +374,22 @@ def run_self_update(repo: str = UPDATE_REPO, repo_dir: Path | None = None) -> in
 
     cmd = [sys.executable, "-m", "pip", "install"]
     if sys.prefix == sys.base_prefix:
-        cmd.append("--user")
+        stdlib = sysconfig.get_path("stdlib")
+        if stdlib and (Path(stdlib) / "EXTERNALLY-MANAGED").is_file():
+            print(
+                "lts-mcp --update: this Python is externally managed. "
+                "Use the package manager that installed lts-mcp, or install it in a virtual environment.",
+                file=sys.stderr,
+            )
+            return 1
+        conda_meta = Path(sys.prefix) / "conda-meta"
+        if (conda_meta / "history").is_file():
+            if any(conda_meta.glob("lts-mcp-*.json")) or any(conda_meta.glob("lts_mcp-*.json")):
+                print("lts-mcp --update: this package is managed by Conda. Update it with Conda instead.", file=sys.stderr)
+                return 1
+            cmd.append("--no-user")
+        else:
+            cmd.append("--user")
     cmd.extend(["--upgrade", "lts-mcp"])
     proc = subprocess.run(cmd, check=False)
     return int(proc.returncode)

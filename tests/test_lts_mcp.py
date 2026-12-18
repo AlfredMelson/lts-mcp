@@ -2622,6 +2622,7 @@ The lemma below is prose, not a subgoal.
                 self.subTest(prefix=prefix),
                 mock.patch.object(update_mod.sys, "prefix", prefix),
                 mock.patch.object(update_mod.sys, "base_prefix", "/python"),
+                mock.patch.object(update_mod.sysconfig, "get_path", return_value=str(non_git_dir)),
                 mock.patch.object(update_mod.subprocess, "run", return_value=mock.Mock(returncode=0)) as run_mock,
             ):
                 rc_wheel = run_self_update(repo="hawktalktech/lts-mcp", repo_dir=non_git_dir)

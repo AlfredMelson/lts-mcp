@@ -342,6 +342,10 @@ lts-mcp --update                                        # git pull --ff-only (ed
 python3 -I -W error -m unittest discover -s tests -v    # zero-warning stdlib test suite
 ```
 
+For a pip installation in Conda, the updater stays inside that environment.
+Update a Conda-managed package with Conda. For an externally managed Python
+install, use its package manager or install `lts-mcp` into a virtual environment.
+
 ### Contributors & Community
 
 Huge thank you to everyone helping make `lts-mcp` faster, safer, and more useful for the Left to Solve community:
