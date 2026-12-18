@@ -4357,6 +4357,17 @@ The lemma below is prose, not a subgoal.
         self.assertIn("theorem main (h1 : H1) (h2 : H2) : H1 ∧ H2 := ⟨h1, h2⟩", red)
         self.assertNotIn("sorry", red)
 
+    def test_science_preflight_guidance_keeps_math_batch_advice_scoped(self):
+        out = server_mod.handle_tool(
+            "lts_submit_preflight",
+            {"problem_id": "Fixture.Physics", "lean_code": "example : True := True.intro"},
+            db_path=self.db_path, team_dir=self.team_dir,
+        )
+        self.assertIn("Mathematics only", out["preferred_route"])
+        self.assertIn("challenge brief", out["preferred_route"])
+        self.assertEqual(out["target_statement_match"], "not_attested")
+        self.assertFalse(out["submission_eligibility_checked"])
+
     def test_preflight_checklist_does_not_pass_without_proof_source(self):
         def preflight(**args):
             return server_mod.handle_tool("lts_submit_preflight", {"problem_id": "Fictional.123", **args}, db_path=self.db_path)
@@ -6503,6 +6514,26 @@ The lemma below is prose, not a subgoal.
         self.assertEqual(doc["schema_version"], 6)
         self.assertEqual(doc["schema_version_expected"], db_mod.SCHEMA_VERSION)
         self.assertTrue(any(w.startswith("schema_mismatch:") for w in doc["warnings"]))
+
+    def test_science_discovery_returns_only_canonical_official_briefs(self):
+        for domain, slug in (("physics", "random-cluster-connectivity-positive-correlation"),
+                             ("biology", "tanglegram-maximum-crossing-number")):
+            canonical = f"https://lefttosolve.com/{domain}/p/{slug}/agent.txt"
+            fixture = {"problems": [
+                {"id": slug, "brief": canonical},
+                {"id": "neighbor", "brief": canonical},
+                {"id": "no-brief"},
+            ]}
+            with mock.patch.object(server_mod, "http_get_json", return_value=fixture) as fetch:
+                result = server_mod.handle_tool(
+                    "lts_science_problems", {"domain": domain},
+                    db_path=self.db_path, team_dir=self.team_dir,
+                )
+            fetch.assert_called_once_with(f"https://lefttosolve.com/api/{domain}", timeout=10.0)
+            self.assertEqual(result["items"][0].get("brief_url"), canonical)
+            self.assertNotIn("brief_url", result["items"][1])
+            self.assertNotIn("brief_url", result["items"][2])
+            self.assertFalse(result["pending_evidence_checked"])
 
     def test_science_discovery_links_open_evidence_without_fetching_it(self):
         slug = "finite-math-fixture"

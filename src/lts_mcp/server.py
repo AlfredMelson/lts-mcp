@@ -1754,7 +1754,10 @@ def _run_submit_preflight(
         "errors": errors,
         "warnings": warnings_list,
         "parsed_imports": parsed_imports,
-        "preferred_route": "Site Queue (OMA_SUBMIT) or [batch] PR via tools/oma.sh — avoid opening 1-PR-per-proof to reduce GitHub gitmon throttling.",
+        "preferred_route": (
+            "Mathematics only: use Site Queue (OMA_SUBMIT) or a [batch] PR via tools/oma.sh; "
+            "avoid one PR per proof. For physics or biology, follow the official challenge brief instead."
+        ),
         "checklist": [
             "Verify the live problem state and check for competing PRs before claiming or submitting.",
             "A local preflight pass is not an official submission verdict; follow the repository's verification workflow.",
@@ -2780,6 +2783,9 @@ def _handle_tool_inner(
             ):
                 search = urllib.parse.urlencode({"q": f'is:pr is:open in:title "{evidence_id}"'})
                 entry["open_evidence_prs_url"] = f"https://github.com/{evidence_repo}/pulls?{search}"
+                brief_url = f"{site}/{domain}/p/{evidence_id}/agent.txt"
+                if p.get("brief") == brief_url:
+                    entry["brief_url"] = brief_url
             items.append(entry)
         return {
             "domain": domain,
