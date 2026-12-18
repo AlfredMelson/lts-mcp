@@ -4305,6 +4305,17 @@ The lemma below is prose, not a subgoal.
         self.assertIn("theorem main (h1 : H1) (h2 : H2) : H1 ∧ H2 := ⟨h1, h2⟩", red)
         self.assertNotIn("sorry", red)
 
+    def test_science_preflight_guidance_keeps_math_batch_advice_scoped(self):
+        out = server_mod.handle_tool(
+            "lts_submit_preflight",
+            {"problem_id": "Fixture.Physics", "lean_code": "example : True := True.intro"},
+            db_path=self.db_path, team_dir=self.team_dir,
+        )
+        self.assertIn("Mathematics only", out["preferred_route"])
+        self.assertIn("challenge brief", out["preferred_route"])
+        self.assertEqual(out["target_statement_match"], "not_attested")
+        self.assertFalse(out["submission_eligibility_checked"])
+
     def test_preflight_checklist_does_not_pass_without_proof_source(self):
         def preflight(**args):
             return server_mod.handle_tool("lts_submit_preflight", {"problem_id": "Fictional.123", **args}, db_path=self.db_path)
