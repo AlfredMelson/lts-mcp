@@ -30,7 +30,7 @@ Pointing an AI agent directly at Left to Solve with raw `curl` calls and `gh` lo
 
 ```bash
 pip install lts-mcp
-# or run directly without installing:
+# Or launch the stdio server without a persistent installation:
 uvx lts-mcp
 ```
 
@@ -150,7 +150,9 @@ the existing Step 0 claim checks are unchanged.
 
 ### Real Lean 4 Kernel Verification
 
-`lts-mcp` ships a checked-in Lean kernel verifier wrapper (`lts-lean-verify` / `python3 -m lts_mcp.verifier`) pinned to the Lean toolchain in `lean-toolchain` (`leanprover/lean4:v4.33.1`). Install it with:
+`lts-mcp` ships a checked-in Lean kernel verifier wrapper (`lts-lean-verify` / `python3 -m lts_mcp.verifier`) pinned to the Lean toolchain in `lean-toolchain` (`leanprover/lean4:v4.33.1`). The wheel includes the verifier command.
+The installer below is only available in a source checkout and sets Elan’s
+default toolchain. Run the helper from that checkout:
 
 ```bash
 ./scripts/install-lean-verifier.sh   # installs the pinned Lean toolchain under ~/.elan
@@ -338,9 +340,14 @@ local provenance in the shared plan, not an official submission verdict.
 lts-mcp --doctor                                        # JSON diagnostics (FTS5, DB, verifiers, skills SHA)
 lts-mcp --install-skills DIR                            # install all 5 bundled */SKILL.md files into DIR
 lts-mcp --check-update                                  # check GitHub releases/tags (24h SQLite cached)
-lts-mcp --update                                        # git pull --ff-only (editable) or pip --upgrade lts-mcp (PyPI)
+lts-mcp --update                                        # update a pip-managed install or clean editable checkout
 python3 -I -W error -m unittest discover -s tests -v    # zero-warning stdlib test suite
 ```
+
+If your client launches the server with `uvx lts-mcp`, refresh the cached release
+with `uvx lts-mcp@latest --doctor`, then restart the client. If you installed
+it with `uv tool install`, use `uv tool upgrade lts-mcp`, then restart. Do not use
+`lts-mcp --update` in a uv-managed tool environment.
 
 For a pip installation in Conda, the updater stays inside that environment.
 Update a Conda-managed package with Conda. For an externally managed Python
@@ -373,7 +380,7 @@ lts-mcp [--role <profiles>] [--doctor] [--install-skills DIR] [--check-update] [
   --doctor              Print JSON diagnostics (FTS5, DB, verifiers, skills SHA/source), exit 0/1
   --install-skills DIR  Copy all 5 bundled */SKILL.md files into DIR atomically, print JSON, exit 0/1
   --check-update        Check latest GitHub release/tag (24h SQLite TTL), print JSON, exit 0
-  --update              Upgrade a wheel in its Python environment, or fast-forward an editable checkout
+  --update              Upgrade a pip-managed install, or fast-forward a clean editable checkout
 
 lts-index [--db PATH] [--site URL] [--max-pages N] [--kind open|known|unformalized|all]
           [--offset N] [--workers 1..6] [--no-reviews] [--fast-refresh]
