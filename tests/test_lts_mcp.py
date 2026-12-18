@@ -2842,6 +2842,31 @@ The lemma below is prose, not a subgoal.
             f"https://github.com/google-deepmind/formal-conjectures/blob/{commit}/{path}",
         )
 
+    def test_problem_state_utf8_preview_never_repeats_a_cursor(self):
+        def preview(offset, max_bytes):
+            return server_mod.handle_tool(
+                "lts_problem_state",
+                {"problem_id": "Fixture.Unicode", "live": False, "include_skeleton": True,
+                 "offset": offset, "max_bytes": max_bytes},
+                db_path=self.db_path, team_dir=self.team_dir,
+            )
+
+        with mock.patch.object(server_mod, "http_get_text", return_value="a∀b") as fetch:
+            first = preview(0, 2)
+            stuck = preview(first["next_offset"], 2)
+            middle = preview(2, 4)
+            last = preview(first["next_offset"], 4)
+            done = preview(5, 1)
+        self.assertEqual(fetch.call_count, 5)
+        self.assertEqual((first["statement_lean"], first["next_offset"]), ("a", 1))
+        self.assertIn("increase max_bytes", stuck.get("statement_lean_error", ""))
+        self.assertIsNone(stuck.get("next_offset"))
+        self.assertIn("UTF-8 character boundary", middle.get("statement_lean_error", ""))
+        self.assertEqual(last["statement_lean"], "∀b")
+        self.assertIsNone(last["next_offset"])
+        self.assertEqual(done["statement_lean"], "")
+        self.assertIsNone(done["next_offset"])
+
     def test_problem_state_blocked_reasons_exact(self):
         with closing(connect(self.db_path)) as conn:
             upsert_problems(
