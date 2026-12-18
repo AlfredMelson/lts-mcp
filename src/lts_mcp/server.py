@@ -1430,14 +1430,18 @@ def _slice_utf8_bounded(text: str, offset: int, max_bytes: int | None) -> tuple[
     start = min(max(0, offset), total_bytes)
     if start == 0 and max_bytes is None:
         return text, total_bytes, False, None, sha256
+    if start < total_bytes and (raw[start] & 0xC0) == 0x80:
+        raise ValueError("offset must be at a UTF-8 character boundary; use the previous next_offset")
     end = total_bytes if max_bytes is None else min(total_bytes, start + max_bytes)
     if end < total_bytes:
         while end > start and (raw[end] & 0xC0) == 0x80:
             end -= 1
+    if end == start < total_bytes:
+        raise ValueError("increase max_bytes to fit the next UTF-8 character (up to 4 bytes)")
     chunk = raw[start:end]
     truncated = end < total_bytes
     next_offset = end if truncated else None
-    return chunk.decode("utf-8", errors="replace"), total_bytes, truncated, next_offset, sha256
+    return chunk.decode("utf-8"), total_bytes, truncated, next_offset, sha256
 
 
 _STD_LEAN_PREFIXES = frozenset({
