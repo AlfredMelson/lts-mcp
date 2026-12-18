@@ -252,6 +252,32 @@ class LtsMcpTests(unittest.TestCase):
         save_plan(plan, self.team_dir)
         self.assertEqual(export_lts_board(pid, self.team_dir)["lts_done_posts"], [])
 
+    def test_teamwork_ratchet_preserves_verified_proof_after_restart(self):
+        pid = "FictionalTeamReplay"
+        code = "lemma pilot : 1 = 1 := rfl"
+        create_or_merge_plan(pid, "fixture", lemmas=[
+            {"name": "pilot", "statement": ": 1 = 1"},
+            {"name": "next", "statement": ": 2 = 2"},
+        ], team_dir=self.team_dir)
+        with mock.patch.object(teamwork_mod, "run_verifier_detail", return_value={"configured": True, "passed": True}):
+            self.assertTrue(post_result(pid, "lemma", "alice", lemma_name="pilot", lean_code=code, team_dir=self.team_dir)["ok"])
+        saved = load_plan(pid, self.team_dir)["lemmas"][0]
+        before = export_lts_board(pid, self.team_dir)
+        self.assertEqual(len(before["lts_done_posts"]), 1)
+        with mock.patch.dict(os.environ, {"LTS_VERIFY_CMD": "", "LTS_REQUIRE_VERIFIER": "0"}):
+            replay = record_ratchet(pid, "pilot", author="alice", sorry_count=0, lean_code=code, team_dir=self.team_dir)
+            self.assertFalse(replay["ok"])
+            self.assertIn("already has a verified proof", replay["error"])
+            other = record_ratchet(
+                pid, "next", author="alice", sorry_count=0,
+                lean_code="lemma next : 2 = 2 := rfl", team_dir=self.team_dir,
+            )
+            self.assertTrue(other["promoted_to_proved"])
+        self.assertEqual(load_plan(pid, self.team_dir)["lemmas"][0], saved)
+        after = export_lts_board(pid, self.team_dir)
+        self.assertEqual(after["lts_done_posts"], before["lts_done_posts"])
+        self.assertEqual(after["progress"], "1/2 lemmas proved")
+
     def test_teamwork_mixed_export_only_includes_successfully_verified_ratchet(self):
         pid = "FictionalTeamMixed"
         draft, final = "lemma draft : 1 = 1 := rfl", "lemma final : 2 = 2 := rfl"

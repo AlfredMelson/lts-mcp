@@ -1355,6 +1355,9 @@ def record_ratchet(
                 "error": f"lemma {lemma_name} currently claimed by {target['claimed_by']} until {target['lease_until']}",
             }
 
+        if mode == "lean_proof" and _proof_verified(target):
+            return {"ok": False, "error": f"lemma {lemma_name} already has a verified proof; kept it unchanged"}
+
         best = target.get("best_ratchet")
         if mode == "lean_proof":
             if isinstance(best, dict) and best.get("mode", "lean_proof") != "lean_proof":
