@@ -2821,6 +2821,27 @@ The lemma below is prose, not a subgoal.
             "FormalConjectures/Wikipedia/DiophantineTuple.lean",
         )
 
+    def test_problem_state_links_pinned_arxiv_source_with_dotted_directory(self):
+        pid = "Arxiv.0805.3777.isGenericRank_matrix"
+        commit = "9097e2f90e66d2f6244209cb1c07f7120d17ec53"
+        path = "FormalConjectures/Arxiv/0805.3777/TensorRank.lean"
+        live = {"id": pid, "liveAgents": 0, "upstreamCommit": commit, "file": path}
+        with (
+            mock.patch.object(server_mod, "http_get_json", return_value=live),
+            mock.patch.object(server_mod, "http_get_text", side_effect=urllib.error.URLError("offline")) as fetch,
+        ):
+            out = server_mod.handle_tool(
+                "lts_problem_state", {"problem_id": pid, "include_skeleton": True},
+                db_path=self.db_path, team_dir=self.team_dir,
+            )
+        fetch.assert_called_once()
+        self.assertIn("offline", out["statement_lean_error"])
+        self.assertNotIn("statement_lean", out)
+        self.assertEqual(
+            out.get("upstream_lean_reference_url"),
+            f"https://github.com/google-deepmind/formal-conjectures/blob/{commit}/{path}",
+        )
+
     def test_problem_state_blocked_reasons_exact(self):
         with closing(connect(self.db_path)) as conn:
             upsert_problems(
