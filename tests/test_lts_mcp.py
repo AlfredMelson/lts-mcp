@@ -3172,6 +3172,8 @@ The lemma below is prose, not a subgoal.
             )
         self.assertFalse(stale_res["index"]["fresh"])
         self.assertIn("index_warning", stale_res)
+        self.assertIn("lts_sync", stale_res["index_warning"])
+        self.assertNotIn("or pass verify_live=true", stale_res["index_warning"])
         self.assertFalse(stale_res["items"][0]["safe_to_attempt"])
         self.assertIn("index_stale", stale_res["items"][0]["blocked_reasons"])
 
@@ -6311,6 +6313,9 @@ The lemma below is prose, not a subgoal.
         self.assertIsInstance(instructions, str)
         self.assertTrue(len(instructions) > 40)
         self.assertIn("lts_triage_batch", instructions)
+        self.assertIn("pr_check_ok", instructions)
+        self.assertIn("recheck the candidate alone", instructions)
+        self.assertIn("standalone PR check", instructions)
         self.assertIn("lts_problem_state", instructions)
         self.assertIn("untrusted_content", instructions)
         self.assertIn("tools/oma.sh", instructions)
